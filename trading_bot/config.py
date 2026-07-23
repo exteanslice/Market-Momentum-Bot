@@ -1,7 +1,16 @@
 """
 trading_bot/config.py
 =====================
-Central configuration for the multi-timeframe trading bot.
+Central configuration for the 6-level multi-timeframe trading bot.
+
+Cascade hierarchy (top-down):
+  Weekly  → macro trend bias
+  Daily   → macro structure confirmation
+  4H      → intermediate trend direction
+  1H      → intermediate BOS / momentum
+  30M     → pre-entry momentum filter
+  15M     → entry-level BOS trigger
+
 Edit symbols, timeframes, and strategy parameters here.
 """
 
@@ -22,55 +31,102 @@ SYMBOLS = {
 }
 
 # ---------------------------------------------------------------------------
-# Multi-Timeframe Configuration
+# Timeframe Definitions
 # ---------------------------------------------------------------------------
-# Each timeframe role maps to a yfinance-compatible interval + lookback.
-# The hierarchy is: TREND (highest) → INTERMEDIATE → ENTRY (lowest)
+# Valid yfinance intervals: 1m 2m 5m 15m 30m 60m 90m 1h 1d 5d 1wk 1mo 3mo
 #
-# Valid yfinance intervals: 1m, 2m, 5m, 15m, 30m, 60m, 90m,
-#                           1h, 1d, 5d, 1wk, 1mo, 3mo
+# Yahoo Finance intraday data caps:
+#   ≤ 30m  → max 60 days lookback
+#   1h/4h  → max 730 days lookback
+#   1d+    → years / "max"
 #
-# Note: Intraday data (<1d) is capped at 60 days by Yahoo Finance.
+# Roles are ordered from highest to lowest timeframe.
 
 TIMEFRAMES = {
-    "trend": {
-        "label": "4H Trend",
-        "interval": "4h",
-        "period": "180d",      # lookback
-        "role": "Confirms overall market direction",
+    "weekly": {
+        "label": "Weekly",
+        "interval": "1wk",
+        "period": "5y",
+        "tier": "macro",
+        "role": "Establishes the dominant long-term trend bias",
     },
-    "intermediate": {
-        "label": "1H Intermediate",
+    "daily": {
+        "label": "Daily",
+        "interval": "1d",
+        "period": "2y",
+        "tier": "macro",
+        "role": "Confirms macro structure: HH/HL (bull) or LH/LL (bear)",
+    },
+    "h4": {
+        "label": "4H",
+        "interval": "4h",
+        "period": "180d",
+        "tier": "intermediate",
+        "role": "Identifies intermediate-term BOS and trend shifts",
+    },
+    "h1": {
+        "label": "1H",
         "interval": "1h",
         "period": "60d",
-        "role": "Confirms structure breaks and momentum alignment",
+        "tier": "intermediate",
+        "role": "Confirms intermediate BOS momentum and EMA alignment",
     },
-    "entry": {
-        "label": "15M Entry",
-        "interval": "15m",
+    "m30": {
+        "label": "30M",
+        "interval": "30m",
         "period": "30d",
-        "role": "Pinpoints precise entry signals",
+        "tier": "entry",
+        "role": "Pre-entry filter — momentum must align before 15M trigger",
+    },
+    "m15": {
+        "label": "15M",
+        "interval": "15m",
+        "period": "15d",
+        "tier": "entry",
+        "role": "Entry trigger — BOS confirmation at lowest timeframe",
     },
 }
 
-# Ordered from highest to lowest (used for cascade confirmation logic)
-TIMEFRAME_ORDER = ["trend", "intermediate", "entry"]
+# Ordered from highest to lowest (cascade direction)
+TIMEFRAME_ORDER = ["weekly", "daily", "h4", "h1", "m30", "m15"]
+
+# Tier groupings
+TIERS = {
+    "macro":        ["weekly", "daily"],
+    "intermediate": ["h4", "h1"],
+    "entry":        ["m30", "m15"],
+}
 
 # ---------------------------------------------------------------------------
 # Trend Analysis Parameters (per timeframe role)
 # ---------------------------------------------------------------------------
 TREND_PARAMS = {
-    "trend": {
-        "fast_ema": 20,
-        "slow_ema": 50,
-        "swing_lookback": 5,   # bars each side to confirm a swing pivot
+    "weekly": {
+        "fast_ema": 10,
+        "slow_ema": 30,
+        "swing_lookback": 3,    # fewer bars needed on weekly
     },
-    "intermediate": {
+    "daily": {
         "fast_ema": 20,
         "slow_ema": 50,
         "swing_lookback": 5,
     },
-    "entry": {
+    "h4": {
+        "fast_ema": 20,
+        "slow_ema": 50,
+        "swing_lookback": 5,
+    },
+    "h1": {
+        "fast_ema": 20,
+        "slow_ema": 50,
+        "swing_lookback": 5,
+    },
+    "m30": {
+        "fast_ema": 9,
+        "slow_ema": 21,
+        "swing_lookback": 4,
+    },
+    "m15": {
         "fast_ema": 9,
         "slow_ema": 21,
         "swing_lookback": 3,
@@ -78,20 +134,33 @@ TREND_PARAMS = {
 }
 
 # ---------------------------------------------------------------------------
-# Break of Structure (BOS) Parameters
+# Break of Structure Parameters (per timeframe role)
 # ---------------------------------------------------------------------------
 BOS_PARAMS = {
-    "trend": {"swing_lookback": 5},
-    "intermediate": {"swing_lookback": 5},
-    "entry": {"swing_lookback": 3},
+    "weekly": {"swing_lookback": 3},
+    "daily":  {"swing_lookback": 5},
+    "h4":     {"swing_lookback": 5},
+    "h1":     {"swing_lookback": 5},
+    "m30":    {"swing_lookback": 4},
+    "m15":    {"swing_lookback": 3},
 }
 
 # ---------------------------------------------------------------------------
 # Signal Confluence Thresholds
+# Per-tier minimum agreement required to validate that tier's signal.
 # ---------------------------------------------------------------------------
-# A signal requires agreement from at least this many timeframe layers.
-# Maximum is 3 (trend + intermediate + entry).
-MIN_CONFLUENCE = 2
+CONFLUENCE = {
+    "macro":        {"min_agree": 1, "total": 2},   # 1/2 macro TFs must agree
+    "intermediate": {"min_agree": 1, "total": 2},   # 1/2 intermediate TFs
+    "entry":        {"min_agree": 1, "total": 2},   # 1/2 entry TFs (LTF trigger)
+}
+
+# All 3 tiers must confirm the same direction for a HIGH-confidence signal.
+# 2 tiers = MEDIUM. 1 tier = LOW / WAIT.
+SIGNAL_THRESHOLDS = {
+    "HIGH":   3,   # all 3 tiers confirmed
+    "MEDIUM": 2,   # 2 of 3 tiers confirmed
+}
 
 # ---------------------------------------------------------------------------
 # Risk Management (informational — no live trading)

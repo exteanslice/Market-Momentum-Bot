@@ -1,17 +1,22 @@
 """
 trading_bot/main.py
 ====================
-Multi-timeframe trading bot — analysis and signal generation only.
+6-level multi-timeframe trading bot — analysis and signals only.
 No live trading.
 
-Pipeline per symbol
--------------------
-  1. Fetch OHLCV data across all configured timeframes (4H / 1H / 15M)
-  2. Run trend analysis on every timeframe (EMA, swing points, HH/HL/LH/LL)
-  3. Detect Break of Structure (BOS) events on every timeframe
-  4. Evaluate cross-timeframe confluence (cascade alignment)
-  5. Generate a final signal with reason and confidence level
-  6. Save signals to a dated CSV
+Cascade hierarchy
+-----------------
+  Weekly  ┐  MACRO tier        → establishes dominant bias
+  Daily   ┘
+  4H      ┐  INTERMEDIATE tier → trend direction + BOS momentum
+  1H      ┘
+  30M     ┐  ENTRY tier        → pre-entry filter + trigger
+  15M     ┘
+
+Signal logic (all 3 tiers must agree for a HIGH-confidence trade):
+  BUY  = macro Bullish + intermediate Bullish BOS + entry Bullish BOS (LTF trigger)
+  SELL = macro Bearish + intermediate Bearish BOS + entry Bearish BOS (LTF trigger)
+  WAIT = any tier missing, ranging, or conflicting
 
 Run
 ---
@@ -27,65 +32,72 @@ import pandas as pd
 from datetime import datetime, timezone
 from dataclasses import dataclass, field
 
-from trading_bot.config import SYMBOLS, TIMEFRAME_ORDER, TIMEFRAMES, MIN_CONFLUENCE
+from trading_bot.config import (
+    SYMBOLS,
+    TIMEFRAME_ORDER,
+    TIMEFRAMES,
+    TIERS,
+    SIGNAL_THRESHOLDS,
+)
 from trading_bot.data_fetcher import fetch_symbol
-from trading_bot.trend_analysis import TrendAnalyzer, TimeframeTrend
+from trading_bot.trend_analysis import TrendAnalyzer
 from trading_bot.bos_detector import BOSDetector, BOSCascade
 
-# ---------------------------------------------------------------------------
-# Signal output directory
-# ---------------------------------------------------------------------------
 SIGNALS_DIR = "signals"
 
 
 # ---------------------------------------------------------------------------
-# Signal data class
+# Signal dataclass
 # ---------------------------------------------------------------------------
 
 @dataclass
 class TradingSignal:
-    symbol: str
-    action: str                    # "BUY", "SELL", "WAIT"
-    confidence: str                # "High", "Medium", "Low"
-    confluence_score: int          # 0–3 timeframes aligned
-    htf_confirmed: bool
-    overall_bias: str              # "Bullish", "Bearish", "Neutral"
-    cascade_direction: str         # BOS cascade direction
-    reasons: list[str] = field(default_factory=list)
-    tf_directions: dict[str, str] = field(default_factory=dict)  # role → direction
-    tf_bos: dict[str, str] = field(default_factory=dict)         # role → last BOS direction
-    last_close: float = 0.0
-    timestamp: str = ""
+    symbol:            str
+    action:            str        # "BUY" | "SELL" | "WAIT"
+    confidence:        str        # "HIGH" | "MEDIUM" | "LOW"
+    tiers_confirmed:   int        # 0–3
+    macro_bias:        str
+    intermediate_bias: str
+    entry_bias:        str
+    cascade_direction: str
+    overall_bias:      str
+    last_close:        float
+    reasons:           list[str] = field(default_factory=list)
+    tf_directions:     dict[str, str] = field(default_factory=dict)
+    tf_bos:            dict[str, str] = field(default_factory=dict)
+    timestamp:         str = ""
+
+    # ---- colours (terminal only) ----------------------------------------
+    @property
+    def _action_col(self) -> str:
+        c = {"BUY": "\033[92m", "SELL": "\033[91m", "WAIT": "\033[93m"}
+        return c.get(self.action, "") + self.action + "\033[0m"
 
     @property
-    def action_color(self) -> str:
-        codes = {"BUY": "\033[92m", "SELL": "\033[91m", "WAIT": "\033[93m"}
-        return codes.get(self.action, "") + self.action + "\033[0m"
-
-    @property
-    def confidence_color(self) -> str:
-        codes = {"High": "\033[92m", "Medium": "\033[93m", "Low": "\033[91m"}
-        return codes.get(self.confidence, "") + self.confidence + "\033[0m"
+    def _conf_col(self) -> str:
+        c = {"HIGH": "\033[92m", "MEDIUM": "\033[93m", "LOW": "\033[91m"}
+        return c.get(self.confidence, "") + self.confidence + "\033[0m"
 
     def to_dict(self) -> dict:
-        return {
-            "timestamp": self.timestamp,
-            "symbol": self.symbol,
-            "action": self.action,
-            "confidence": self.confidence,
-            "confluence_score": self.confluence_score,
-            "htf_confirmed": self.htf_confirmed,
-            "overall_bias": self.overall_bias,
+        d: dict = {
+            "timestamp":         self.timestamp,
+            "symbol":            self.symbol,
+            "action":            self.action,
+            "confidence":        self.confidence,
+            "tiers_confirmed":   self.tiers_confirmed,
+            "overall_bias":      self.overall_bias,
             "cascade_direction": self.cascade_direction,
-            "last_close": round(self.last_close, 4),
-            "htf_trend": self.tf_directions.get("trend", "—"),
-            "mtf_trend": self.tf_directions.get("intermediate", "—"),
-            "ltf_trend": self.tf_directions.get("entry", "—"),
-            "htf_bos": self.tf_bos.get("trend", "—"),
-            "mtf_bos": self.tf_bos.get("intermediate", "—"),
-            "ltf_bos": self.tf_bos.get("entry", "—"),
-            "reasons": " | ".join(self.reasons),
+            "last_close":        round(self.last_close, 4),
+            "macro_bias":        self.macro_bias,
+            "intermediate_bias": self.intermediate_bias,
+            "entry_bias":        self.entry_bias,
+            "reasons":           " | ".join(self.reasons),
         }
+        for role in TIMEFRAME_ORDER:
+            lbl = TIMEFRAMES[role]["label"]
+            d[f"trend_{lbl}"]   = self.tf_directions.get(role, "—")
+            d[f"bos_{lbl}"]     = self.tf_bos.get(role, "—")
+        return d
 
 
 # ---------------------------------------------------------------------------
@@ -93,112 +105,167 @@ class TradingSignal:
 # ---------------------------------------------------------------------------
 
 def build_signal(
-    symbol: str,
-    ta: TrendAnalyzer,
+    symbol:   str,
+    ta:       TrendAnalyzer,
     detector: BOSDetector,
 ) -> TradingSignal:
     """
-    Combine trend analysis and BOS results into a final trading signal.
+    Combine 6-level trend + BOS results into a single actionable signal.
 
-    Decision logic
-    --------------
-    BUY conditions (all must hold):
-      1. Higher timeframe (HTF) trend is Uptrend or overall bias is Bullish
-      2. BOS cascade direction is Bullish
-      3. Cascade confluence ≥ MIN_CONFLUENCE timeframes
-      4. Entry timeframe (LTF) last BOS is also Bullish
+    3-tier gate
+    -----------
+    Tier 1 (Macro)        : Weekly + Daily trend bias must agree.
+    Tier 2 (Intermediate) : 4H + 1H BOS cascade must confirm macro direction.
+    Tier 3 (Entry)        : 30M or 15M must show a BOS in the same direction
+                            to act as the actual entry trigger.
 
-    SELL conditions (mirror of BUY):
-      1. HTF trend is Downtrend or overall bias is Bearish
-      2. BOS cascade direction is Bearish
-      3. Cascade confluence ≥ MIN_CONFLUENCE
-      4. LTF last BOS is Bearish
-
-    WAIT: any other combination
+    Confidence
+    ----------
+    HIGH   = all 3 tiers confirmed
+    MEDIUM = 2 tiers confirmed
+    LOW    = 1 tier confirmed → WAIT
     """
     cascade: BOSCascade | None = detector.cascade
-    bias = ta.overall_bias()
-    htf_ok = ta.htf_confirmed()
-    htf_dir = ta.results.get("trend")
-    htf_trend = htf_dir.direction if htf_dir else "Ranging"
+
+    macro_bias  = ta.tier_bias("macro")
+    int_bias    = ta.tier_bias("intermediate")   # trend direction tier
+    entry_bias  = ta.tier_bias("entry")          # trend direction tier
+    overall     = ta.overall_bias()
+
+    cascade_dir = cascade.direction if cascade else "Neutral"
+    tier_bos    = detector.tier_bos
+
+    macro_bos_dir = tier_bos.get("macro",        None)
+    int_bos_dir   = tier_bos.get("intermediate", None)
+    entry_bos_dir = tier_bos.get("entry",        None)
+
+    macro_bos   = macro_bos_dir.direction        if macro_bos_dir   else "Neutral"
+    int_bos     = int_bos_dir.direction          if int_bos_dir     else "Neutral"
+    entry_bos   = entry_bos_dir.direction        if entry_bos_dir   else "Neutral"
+
+    # Last BOS on the true entry TF (15M)
+    ltf_bos = detector.last_direction("m15") or "—"
+    mtf_bos = detector.last_direction("m30") or "—"
 
     tf_directions = {role: r.direction for role, r in ta.results.items()}
-    tf_bos = {role: (detector.last_direction(role) or "—") for role in TIMEFRAME_ORDER}
-
-    ltf_bos = detector.last_direction("entry")
-    mtf_bos = detector.last_direction("intermediate")
-
-    cascade_dir = cascade.direction if cascade else "None"
-    confluence = cascade.confluence_score if cascade else 0
+    tf_bos        = {role: (detector.last_direction(role) or "—") for role in TIMEFRAME_ORDER}
 
     last_close = 0.0
-    if "entry" in ta.results and ta.results["entry"].df is not None:
-        last_close = float(ta.results["entry"].df["close"].iloc[-1])
-    elif "intermediate" in ta.results and ta.results["intermediate"].df is not None:
-        last_close = float(ta.results["intermediate"].df["close"].iloc[-1])
+    for role in ["m15", "m30", "h1", "h4"]:
+        r = ta.results.get(role)
+        if r and r.df is not None:
+            last_close = float(r.df["close"].iloc[-1])
+            break
 
-    reasons: list[str] = []
-    action = "WAIT"
-    confidence = "Low"
+    reasons:    list[str] = []
+    action      = "WAIT"
+    confidence  = "LOW"
 
-    # ---- BUY logic --------------------------------------------------------
-    if (
-        htf_trend in ("Uptrend",) or bias == "Bullish"
-    ) and cascade_dir == "Bullish" and confluence >= MIN_CONFLUENCE:
-        if ltf_bos == "Bullish":
-            action = "BUY"
-            reasons.append(f"HTF={htf_trend} (macro bias Bullish)")
-            reasons.append(f"BOS cascade Bullish across {confluence} timeframes")
-            reasons.append(f"LTF ({TIMEFRAMES['entry']['label']}) last BOS is Bullish — entry signal confirmed")
-            if mtf_bos == "Bullish":
-                reasons.append(f"MTF ({TIMEFRAMES['intermediate']['label']}) BOS also Bullish — added confluence")
-            confidence = "High" if (htf_ok and confluence >= 3) else "Medium"
-        else:
-            action = "WAIT"
-            reasons.append(f"Trend Bullish (HTF={htf_trend}, cascade={confluence}) but LTF BOS not yet Bullish — wait for LTF confirmation")
+    # -----------------------------------------------------------------------
+    # Count how many tiers are aligned in each direction
+    # -----------------------------------------------------------------------
 
-    # ---- SELL logic -------------------------------------------------------
-    elif (
-        htf_trend in ("Downtrend",) or bias == "Bearish"
-    ) and cascade_dir == "Bearish" and confluence >= MIN_CONFLUENCE:
-        if ltf_bos == "Bearish":
-            action = "SELL"
-            reasons.append(f"HTF={htf_trend} (macro bias Bearish)")
-            reasons.append(f"BOS cascade Bearish across {confluence} timeframes")
-            reasons.append(f"LTF ({TIMEFRAMES['entry']['label']}) last BOS is Bearish — entry signal confirmed")
-            if mtf_bos == "Bearish":
-                reasons.append(f"MTF ({TIMEFRAMES['intermediate']['label']}) BOS also Bearish — added confluence")
-            confidence = "High" if (htf_ok and confluence >= 3) else "Medium"
-        else:
-            action = "WAIT"
-            reasons.append(f"Trend Bearish (HTF={htf_trend}, cascade={confluence}) but LTF BOS not yet Bearish — wait for LTF confirmation")
+    def _tier_agrees(trend_bias: str, bos_dir: str, direction: str) -> bool:
+        """A tier 'agrees' with a direction when both its trend and BOS point that way."""
+        trend_ok = trend_bias == direction or trend_bias == (
+            "Bullish" if direction == "Bullish" else "Bearish"
+        )
+        bos_ok = bos_dir == direction
+        return trend_ok and bos_ok
 
-    # ---- WAIT / Ranging ---------------------------------------------------
-    else:
-        action = "WAIT"
-        if not htf_ok:
-            reasons.append(f"HTF is Ranging — no clear macro trend, standing aside")
-        elif cascade_dir == "None":
-            reasons.append(f"No BOS cascade alignment across timeframes")
-        elif confluence < MIN_CONFLUENCE:
+    for target_dir in ("Bullish", "Bearish"):
+        action_str = "BUY" if target_dir == "Bullish" else "SELL"
+        opposite   = "Bearish" if target_dir == "Bullish" else "Bullish"
+
+        # Macro tier: trend bias (Weekly + Daily) — no BOS requirement at macro level
+        macro_ok = macro_bias == target_dir
+
+        # Intermediate tier: 4H+1H trend bias AND BOS cascade
+        inter_ok = (int_bias == target_dir) and (int_bos == target_dir)
+
+        # Entry tier: 30M or 15M BOS confirmed
+        entry_ok = entry_bos == target_dir
+
+        tiers_ok = sum([macro_ok, inter_ok, entry_ok])
+
+        if tiers_ok == 0:
+            continue   # try the other direction
+
+        # Build the signal
+        if macro_ok:
             reasons.append(
-                f"BOS direction is {cascade_dir} but confluence only {confluence}/{MIN_CONFLUENCE} required"
+                f"Macro ({', '.join(TIMEFRAMES[r]['label'] for r in TIERS['macro'])}): "
+                f"bias = {target_dir}"
             )
         else:
-            reasons.append(f"Mixed signals: bias={bias}, cascade={cascade_dir}, LTF BOS={ltf_bos}")
+            reasons.append(
+                f"Macro not confirmed (bias={macro_bias}) — trade requires macro alignment"
+            )
+
+        if inter_ok:
+            reasons.append(
+                f"Intermediate ({', '.join(TIMEFRAMES[r]['label'] for r in TIERS['intermediate'])}): "
+                f"trend={int_bias}, BOS={int_bos} ✓"
+            )
+        else:
+            reasons.append(
+                f"Intermediate not confirmed — trend={int_bias}, BOS={int_bos}"
+            )
+
+        if entry_ok:
+            reasons.append(
+                f"Entry ({', '.join(TIMEFRAMES[r]['label'] for r in TIERS['entry'])}): "
+                f"BOS={entry_bos}  15M={ltf_bos}  30M={mtf_bos} ✓"
+            )
+        else:
+            reasons.append(
+                f"Entry not triggered yet — 30M BOS={mtf_bos}, 15M BOS={ltf_bos}"
+            )
+
+        # Determine confidence and action
+        if tiers_ok >= SIGNAL_THRESHOLDS["HIGH"]:      # 3
+            action     = action_str
+            confidence = "HIGH"
+        elif tiers_ok >= SIGNAL_THRESHOLDS["MEDIUM"]:  # 2
+            if entry_ok:
+                # Entry triggered with only 2 tiers — still tradeable
+                action     = action_str
+                confidence = "MEDIUM"
+            else:
+                action = "WAIT"
+                confidence = "LOW"
+                reasons.append("Entry tier not triggered — wait for LTF BOS confirmation")
+        else:
+            action     = "WAIT"
+            confidence = "LOW"
+            reasons.append(f"Only {tiers_ok}/3 tiers confirmed — insufficient confluence")
+
+        break   # only process the dominant direction
+
+    if not reasons:
+        reasons.append(
+            f"No directional alignment — macro={macro_bias}, "
+            f"intermediate trend={int_bias}, BOS cascade={cascade_dir}"
+        )
 
     return TradingSignal(
         symbol=symbol,
         action=action,
         confidence=confidence,
-        confluence_score=confluence,
-        htf_confirmed=htf_ok,
-        overall_bias=bias,
+        tiers_confirmed=sum([
+            macro_bias in ("Bullish", "Bearish"),
+            int_bos in ("Bullish", "Bearish"),
+            entry_bos in ("Bullish", "Bearish"),
+        ]),
+        macro_bias=macro_bias,
+        intermediate_bias=int_bias,
+        entry_bias=entry_bos,
         cascade_direction=cascade_dir,
+        overall_bias=overall,
+        last_close=last_close,
         reasons=reasons,
         tf_directions=tf_directions,
         tf_bos=tf_bos,
-        last_close=last_close,
         timestamp=datetime.now(timezone.utc).isoformat(timespec="seconds"),
     )
 
@@ -208,117 +275,152 @@ def build_signal(
 # ---------------------------------------------------------------------------
 
 def run_symbol(symbol: str) -> TradingSignal:
-    desc = SYMBOLS[symbol]["description"]
-    _banner(f"  {symbol}  —  {desc}")
+    _banner(f"  {symbol}  —  {SYMBOLS[symbol]['description']}")
 
-    # Step 1: Fetch data across all timeframes
-    print(f"\n[1/3] Fetching data ({', '.join(TIMEFRAMES[r]['interval'] for r in TIMEFRAME_ORDER)}) ...")
+    # 1. Fetch
+    print(f"\n[1/3] Fetching 6 timeframes ...")
+    print()
     data = fetch_symbol(symbol, verbose=True)
 
-    # Step 2: Trend analysis
-    print(f"\n[2/3] Trend analysis ...")
+    # 2. Trend
+    print(f"\n[2/3] Trend analysis (Weekly → Daily → 4H → 1H → 30M → 15M) ...")
     ta = TrendAnalyzer(symbol, data)
     ta.analyze_all()
     ta.print_summary()
 
-    # Step 3: BOS detection
-    print(f"\n[3/3] BOS detection ...")
+    # 3. BOS
+    print(f"\n[3/3] Break of Structure detection ...")
     detector = BOSDetector(symbol, ta.results)
     detector.detect_all()
     detector.print_summary()
 
     # Signal
-    signal = build_signal(symbol, ta, detector)
-    _print_signal(signal)
-    return signal
+    sig = build_signal(symbol, ta, detector)
+    _print_signal(sig)
+    return sig
 
+
+# ---------------------------------------------------------------------------
+# Signal print
+# ---------------------------------------------------------------------------
 
 def _print_signal(sig: TradingSignal) -> None:
-    w = 62
-    print()
-    print("┌" + "─" * (w - 2) + "┐")
-    print(f"│  FINAL SIGNAL  [{sig.symbol}]" + " " * (w - 26 - len(sig.symbol)) + "│")
-    print("├" + "─" * (w - 2) + "┤")
-    print(f"│  Action     : {sig.action_color:<30}              │")
-    print(f"│  Confidence : {sig.confidence_color:<30}              │")
-    print(f"│  Close      : {sig.last_close:<20.4f}                    │")
-    print(f"│  Bias       : {sig.overall_bias:<20}                    │")
-    print(f"│  BOS Cascade: {sig.cascade_direction:<20} (score {sig.confluence_score}/3)         │")
-    print(f"│  HTF        : {str(sig.htf_confirmed):<20}                    │")
-    print("├" + "─" * (w - 2) + "┤")
+    W = 66
+    _box_line  = "─" * (W - 2)
+    _tier_line = "─" * (W - 2)
+
+    print("┌" + _box_line + "┐")
+    _row(f"  FINAL SIGNAL  [{sig.symbol}]  →  {sig._action_col}", W)
+    _row(f"  Confidence: {sig._conf_col}   ({sig.tiers_confirmed}/3 tiers confirmed)", W)
+    _row(f"  Close: {sig.last_close:.4f}   Bias: {sig.overall_bias}   Cascade: {sig.cascade_direction}", W)
+    print("├" + _tier_line + "┤")
+
+    # Per-tier table
+    tier_labels = {
+        "macro":        f"MACRO       ({' + '.join(TIMEFRAMES[r]['label'] for r in TIERS['macro'])})",
+        "intermediate": f"INTERMEDIATE({' + '.join(TIMEFRAMES[r]['label'] for r in TIERS['intermediate'])})",
+        "entry":        f"ENTRY       ({' + '.join(TIMEFRAMES[r]['label'] for r in TIERS['entry'])})",
+    }
+    tier_vals = {
+        "macro":        sig.macro_bias,
+        "intermediate": sig.intermediate_bias,
+        "entry":        sig.entry_bias,
+    }
+    for tier, lbl in tier_labels.items():
+        v = tier_vals[tier]
+        check = "✓" if v in ("Bullish", "Bearish") else "–"
+        _row(f"  {check} {lbl:<38} {_col(v)}", W)
+
+    print("├" + _tier_line + "┤")
+
+    # Reasons
     for r in sig.reasons:
-        # Wrap long reason lines
-        wrapped = _wrap(r, w - 6)
-        for line in wrapped:
-            print(f"│  {line:<{w - 4}}│")
-    print("├" + "─" * (w - 2) + "┤")
-    print(f"│  {'TF':<16} {'Trend':<14} {'Last BOS':<14}│")
-    print(f"│  {'─'*16} {'─'*14} {'─'*14}│")
+        for line in _wrap(r, W - 4):
+            _row(f"  {line}", W)
+
+    print("├" + _tier_line + "┤")
+
+    # Per-TF mini table
+    _row(f"  {'TF':<8} {'Tier':<14} {'Trend':<14} {'Last BOS'}", W)
+    _row(f"  {'─'*7} {'─'*13} {'─'*13} {'─'*10}", W)
     for role in TIMEFRAME_ORDER:
-        lbl = TIMEFRAMES[role]["label"][:15]
-        d = sig.tf_directions.get(role, "—")
-        b = sig.tf_bos.get(role, "—")
-        print(f"│  {lbl:<16} {d:<14} {b:<14}│")
-    print("└" + "─" * (w - 2) + "┘")
+        lbl  = TIMEFRAMES[role]["label"]
+        tier = TIMEFRAMES[role]["tier"]
+        d    = sig.tf_directions.get(role, "—")
+        b    = sig.tf_bos.get(role, "—")
+        _row(f"  {lbl:<8} {tier:<14} {d:<14} {b}", W)
+
+    print("└" + _box_line + "┘")
     print()
+
+
+def _row(content: str, width: int) -> None:
+    """Print a box row, stripping ANSI for length calculation."""
+    import re
+    clean = re.sub(r'\033\[[0-9;]*m', '', content)
+    pad   = max(0, width - 2 - len(clean))
+    print(f"│{content}{' ' * pad}│")
+
+
+def _col(text: str) -> str:
+    codes = {"Bullish": "\033[92m", "Bearish": "\033[91m", "Neutral": "\033[93m",
+             "Mixed": "\033[93m"}
+    return codes.get(text, "") + text + "\033[0m"
 
 
 def _wrap(text: str, width: int) -> list[str]:
-    """Simple word-wrap helper."""
     words = text.split()
-    lines, current = [], ""
-    for word in words:
-        if len(current) + len(word) + 1 > width:
-            lines.append(current)
-            current = word
+    lines, cur = [], ""
+    for w in words:
+        if len(cur) + len(w) + 1 > width:
+            lines.append(cur)
+            cur = w
         else:
-            current = (current + " " + word).strip()
-    if current:
-        lines.append(current)
+            cur = (cur + " " + w).strip()
+    if cur:
+        lines.append(cur)
     return lines or [""]
 
 
 # ---------------------------------------------------------------------------
-# Final summary and CSV export
+# Final summary + CSV
 # ---------------------------------------------------------------------------
 
 def print_final_summary(signals: list[TradingSignal]) -> None:
-    w = 72
-    print("\n\n" + "=" * w)
+    W = 80
+    print("\n\n" + "=" * W)
     print("  FINAL SIGNAL SUMMARY — ALL SYMBOLS")
-    print("=" * w)
-    print(f"  {'Symbol':<10} {'Action':<7} {'Conf.':<9} {'Bias':<10} {'BOS Cascade':<14} Score")
-    print(f"  {'─'*9} {'─'*6} {'─'*8} {'─'*9} {'─'*13} {'─'*5}")
-    for sig in signals:
-        htf_mark = "✓" if sig.htf_confirmed else "✗"
+    print("=" * W)
+    hdr = f"  {'Symbol':<10} {'Action':<6} {'Conf.':<8} {'Macro':<10} {'Inter.':<10} {'Entry':<10} {'Cascade'}"
+    print(hdr)
+    print(f"  {'─'*9} {'─'*5} {'─'*7} {'─'*9} {'─'*9} {'─'*9} {'─'*9}")
+    for s in signals:
         print(
-            f"  {sig.symbol:<10} {sig.action:<7} {sig.confidence:<9} "
-            f"{sig.overall_bias:<10} {sig.cascade_direction:<14} "
-            f"{sig.confluence_score}/3  HTF:{htf_mark}"
+            f"  {s.symbol:<10} {s.action:<6} {s.confidence:<8} "
+            f"{s.macro_bias:<10} {s.intermediate_bias:<10} "
+            f"{s.entry_bias:<10} {s.cascade_direction} ({s.tiers_confirmed}/3)"
         )
-    print("=" * w)
+    print("=" * W)
 
 
 def save_signals(signals: list[TradingSignal]) -> None:
     os.makedirs(SIGNALS_DIR, exist_ok=True)
-    date_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-    path = os.path.join(SIGNALS_DIR, f"signals_{date_str}.csv")
-    rows = [s.to_dict() for s in signals]
-    df = pd.DataFrame(rows)
-    write_header = not os.path.exists(path)
-    df.to_csv(path, mode="a", index=False, header=write_header)
-    print(f"\n  [Signals appended → {path}]")
+    date = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    path = os.path.join(SIGNALS_DIR, f"signals_{date}.csv")
+    df   = pd.DataFrame([s.to_dict() for s in signals])
+    df.to_csv(path, mode="a", index=False, header=not os.path.exists(path))
+    print(f"\n  [Signals saved → {path}]")
 
 
 # ---------------------------------------------------------------------------
-# Banner helpers
+# Banner
 # ---------------------------------------------------------------------------
 
 def _banner(title: str) -> None:
-    w = 66
-    print("\n" + "█" * w)
-    print(f"  {title}")
-    print("█" * w)
+    W = 68
+    print("\n" + "█" * W)
+    print(title)
+    print("█" * W)
 
 
 # ---------------------------------------------------------------------------
@@ -327,21 +429,24 @@ def _banner(title: str) -> None:
 
 def main() -> list[TradingSignal]:
     now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
-    print("\n" + "█" * 66)
-    print("  MULTI-TIMEFRAME TRADING BOT")
-    print(f"  Symbols  : {', '.join(SYMBOLS.keys())}")
-    tfs = " → ".join(f"{TIMEFRAMES[r]['label']} ({TIMEFRAMES[r]['interval']})" for r in TIMEFRAME_ORDER)
-    print(f"  Timeframes: {tfs}")
-    print(f"  Run at   : {now}")
-    print("█" * 66)
+    W = 68
+    print("█" * W)
+    print("  MULTI-TIMEFRAME TRADING BOT  (6-level cascade)")
+    print(f"  Symbols    : {', '.join(SYMBOLS.keys())}")
+    cascade = "  →  ".join(
+        f"{TIMEFRAMES[r]['label']} ({TIMEFRAMES[r]['tier']})"
+        for r in TIMEFRAME_ORDER
+    )
+    print(f"  Cascade    : {cascade}")
+    print(f"  Run at     : {now}")
+    print("█" * W)
 
     signals: list[TradingSignal] = []
-    errors: list[dict] = []
+    errors:  list[dict]          = []
 
     for symbol in SYMBOLS:
         try:
-            sig = run_symbol(symbol)
-            signals.append(sig)
+            signals.append(run_symbol(symbol))
         except Exception as exc:
             print(f"\n[ERROR] {symbol}: {exc}", file=sys.stderr)
             errors.append({"symbol": symbol, "error": str(exc)})

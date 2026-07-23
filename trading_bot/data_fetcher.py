@@ -1,30 +1,36 @@
 """
 trading_bot/data_fetcher.py
 ===========================
-Downloads OHLCV price data across multiple timeframes using yfinance.
+Downloads OHLCV data across all 6 configured timeframes using yfinance.
+
+Hierarchy fetched:
+  Weekly → Daily → 4H → 1H → 30M → 15M
 
 Usage:
     from trading_bot.data_fetcher import DataFetcher
     fetcher = DataFetcher("BTCUSD")
     data = fetcher.fetch_all_timeframes()
-    df_4h = data["trend"]
-    df_1h = data["intermediate"]
-    df_15m = data["entry"]
+    df_weekly = data["weekly"]
+    df_daily  = data["daily"]
+    df_h4     = data["h4"]
+    df_h1     = data["h1"]
+    df_m30    = data["m30"]
+    df_m15    = data["m15"]
 """
 
 import yfinance as yf
 import pandas as pd
 from typing import Optional
-from trading_bot.config import SYMBOLS, TIMEFRAMES, TIMEFRAME_ORDER
+from trading_bot.config import SYMBOLS, TIMEFRAMES, TIMEFRAME_ORDER, TIERS
 
 
 class DataFetcher:
     """
-    Fetches OHLCV data for a single symbol across all configured timeframes.
+    Fetches OHLCV data for one symbol across all configured timeframes.
 
     Parameters
     ----------
-    symbol : str  — key from config.SYMBOLS e.g. "BTCUSD" or "XAUUSD"
+    symbol : str  — key from config.SYMBOLS, e.g. "BTCUSD" or "XAUUSD"
     """
 
     def __init__(self, symbol: str):
@@ -43,50 +49,42 @@ class DataFetcher:
 
     def fetch_all_timeframes(self, verbose: bool = True) -> dict[str, pd.DataFrame]:
         """
-        Download data for every timeframe defined in config.TIMEFRAME_ORDER.
+        Download OHLCV for every role in TIMEFRAME_ORDER.
 
         Returns
         -------
-        dict  timeframe_role → pd.DataFrame (OHLCV, datetime index)
+        dict  role → pd.DataFrame (lowercase OHLCV columns, datetime index)
         """
+        if verbose:
+            tier_str = "  →  ".join(
+                f"{TIMEFRAMES[r]['label']}" for r in TIMEFRAME_ORDER
+            )
+            print(f"  [{self.symbol}] {tier_str}")
+            print()
+
         result: dict[str, pd.DataFrame] = {}
         for role in TIMEFRAME_ORDER:
-            tf = TIMEFRAMES[role]
-            df = self.fetch(role, verbose=verbose)
-            result[role] = df
+            result[role] = self._fetch_one(role, verbose=verbose)
+
         self._cache = result
         return result
 
-    def fetch(
+    def _fetch_one(
         self,
-        timeframe_role: str,
+        role: str,
         interval: Optional[str] = None,
         period: Optional[str] = None,
         verbose: bool = True,
     ) -> pd.DataFrame:
-        """
-        Download OHLCV for one timeframe role ("trend", "intermediate", "entry").
-        Optionally override interval/period directly.
-
-        Returns
-        -------
-        pd.DataFrame  with lowercase columns: open, high, low, close, volume
-                      indexed by datetime (UTC aware)
-        """
-        if timeframe_role not in TIMEFRAMES:
-            raise ValueError(
-                f"Unknown timeframe role '{timeframe_role}'. "
-                f"Available: {list(TIMEFRAMES.keys())}"
-            )
-
-        tf_cfg = TIMEFRAMES[timeframe_role]
-        _interval = interval or tf_cfg["interval"]
-        _period = period or tf_cfg["period"]
+        cfg = TIMEFRAMES[role]
+        _interval = interval or cfg["interval"]
+        _period   = period   or cfg["period"]
+        tier      = cfg["tier"].upper()
 
         if verbose:
             print(
-                f"  [Fetch] {self.symbol} | {tf_cfg['label']:<22} "
-                f"interval={_interval:<4}  period={_period}"
+                f"  [Fetch] {self.symbol:<8} │ {cfg['label']:<8} ({tier:<12}) "
+                f"interval={_interval:<5} period={_period}"
             )
 
         raw = yf.download(
@@ -100,56 +98,47 @@ class DataFetcher:
 
         if raw.empty:
             raise RuntimeError(
-                f"No data for {self.symbol} ({self.ticker}) "
+                f"No data returned for {self.symbol} ({self.ticker}) "
                 f"interval={_interval} period={_period}. "
-                "Check your internet connection or Yahoo Finance limits."
+                "Check connectivity or Yahoo Finance period limits."
             )
 
-        df = self._normalise(raw)
+        df = _normalise(raw)
 
         if verbose:
             print(
-                f"           → {len(df):>5} candles  "
+                f"  {'':>43} → {len(df):>5} candles  "
                 f"({df.index[0].strftime('%Y-%m-%d')} → "
                 f"{df.index[-1].strftime('%Y-%m-%d')})"
             )
 
         return df
 
-    # ------------------------------------------------------------------
-    # Static helpers
-    # ------------------------------------------------------------------
 
-    @staticmethod
-    def _normalise(raw: pd.DataFrame) -> pd.DataFrame:
-        """Lowercase columns, keep OHLCV, ensure datetime index."""
-        raw.columns = [
-            c[0].lower() if isinstance(c, tuple) else c.lower()
-            for c in raw.columns
-        ]
-        keep = [c for c in ("open", "high", "low", "close", "volume") if c in raw.columns]
-        df = raw[keep].copy()
-        df.index.name = "datetime"
-        df = df.dropna(subset=["close"])
-        return df
+# ---------------------------------------------------------------------------
+# Module-level helpers
+# ---------------------------------------------------------------------------
+
+def _normalise(raw: pd.DataFrame) -> pd.DataFrame:
+    """Lowercase columns, keep OHLCV, drop NaN closes, name index."""
+    raw.columns = [
+        c[0].lower() if isinstance(c, tuple) else c.lower()
+        for c in raw.columns
+    ]
+    keep = [c for c in ("open", "high", "low", "close", "volume") if c in raw.columns]
+    df = raw[keep].copy()
+    df.index.name = "datetime"
+    df = df.dropna(subset=["close"])
+    return df
 
 
 def fetch_symbol(symbol: str, verbose: bool = True) -> dict[str, pd.DataFrame]:
-    """
-    Module-level convenience function.
-    Returns all timeframe DataFrames for one symbol.
-    """
+    """Convenience wrapper — fetch all timeframes for one symbol."""
     return DataFetcher(symbol).fetch_all_timeframes(verbose=verbose)
 
 
 def fetch_all_symbols(verbose: bool = True) -> dict[str, dict[str, pd.DataFrame]]:
-    """
-    Fetch all timeframes for every symbol in config.SYMBOLS.
-
-    Returns
-    -------
-    dict  symbol → { timeframe_role → pd.DataFrame }
-    """
+    """Fetch all timeframes for every symbol in config.SYMBOLS."""
     return {sym: fetch_symbol(sym, verbose=verbose) for sym in SYMBOLS}
 
 
@@ -158,7 +147,15 @@ def fetch_all_symbols(verbose: bool = True) -> dict[str, dict[str, pd.DataFrame]
 # ---------------------------------------------------------------------------
 if __name__ == "__main__":
     for sym in ["BTCUSD", "XAUUSD"]:
-        print(f"\n── {sym} ──────────────────────────────")
+        print(f"\n{'─' * 60}")
+        print(f"  {sym}")
+        print(f"{'─' * 60}")
         data = fetch_symbol(sym)
+        print()
         for role, df in data.items():
-            print(f"  {role:>14}: {len(df)} rows  last_close={df['close'].iloc[-1]:.2f}")
+            tier = TIMEFRAMES[role]["tier"].upper()
+            print(
+                f"  {TIMEFRAMES[role]['label']:<8} ({tier:<12}) "
+                f"{len(df):>5} rows   "
+                f"last_close = {df['close'].iloc[-1]:.2f}"
+            )
