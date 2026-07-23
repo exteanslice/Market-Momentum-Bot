@@ -1,208 +1,342 @@
 """
 trading_bot/trend_analysis.py
 ==============================
-Trend analysis tools:
+Multi-timeframe trend analysis:
   - Exponential Moving Averages (EMA)
-  - Swing Highs and Swing Lows detection
-  - Trend direction classification (Uptrend / Downtrend / Ranging)
-  - Higher Highs / Higher Lows / Lower Highs / Lower Lows labelling
+  - Swing High / Swing Low detection
+  - Market structure labelling: HH, HL, LH, LL
+  - Trend direction classification per timeframe
+  - Cross-timeframe trend summary
 
 Usage:
     from trading_bot.trend_analysis import TrendAnalyzer
-    ta = TrendAnalyzer(df)
-    ta.analyze()
-    print(ta.trend_direction())
+    ta = TrendAnalyzer("BTCUSD", data)   # data = dict from DataFetcher
+    results = ta.analyze_all()
+    ta.print_summary()
 """
+
+from __future__ import annotations
 
 import pandas as pd
 import numpy as np
-from trading_bot.config import TREND
+from dataclasses import dataclass, field
+from typing import Optional
+from trading_bot.config import TIMEFRAME_ORDER, TIMEFRAMES, TREND_PARAMS
 
+
+# ---------------------------------------------------------------------------
+# Data classes
+# ---------------------------------------------------------------------------
+
+@dataclass
+class SwingPoint:
+    """A confirmed swing high or swing low."""
+    timestamp: pd.Timestamp
+    price: float
+    kind: str          # "high" or "low"
+    label: str         # "HH", "HL", "LH", "LL", or "SH"/"SL" (first point)
+
+
+@dataclass
+class TimeframeTrend:
+    """Trend analysis result for a single timeframe."""
+    role: str                          # "trend", "intermediate", "entry"
+    label: str                         # human label e.g. "4H Trend"
+    direction: str                     # "Uptrend", "Downtrend", "Ranging"
+    ema_fast: float
+    ema_slow: float
+    ema_signal: str                    # "Bullish", "Bearish", "Neutral"
+    swing_highs: list[SwingPoint] = field(default_factory=list)
+    swing_lows: list[SwingPoint] = field(default_factory=list)
+    last_hh: Optional[SwingPoint] = None
+    last_ll: Optional[SwingPoint] = None
+    last_hl: Optional[SwingPoint] = None
+    last_lh: Optional[SwingPoint] = None
+    df: Optional[pd.DataFrame] = None  # enriched OHLCV
+
+
+# ---------------------------------------------------------------------------
+# Main class
+# ---------------------------------------------------------------------------
 
 class TrendAnalyzer:
     """
-    Attaches trend-related columns to a price DataFrame and exposes
-    helper methods for querying the current market structure.
+    Runs trend analysis on all timeframes for one symbol.
 
     Parameters
     ----------
-    df            : pd.DataFrame  — OHLCV data (output of data_fetcher)
-    fast_period   : int           — EMA fast period (default from config)
-    slow_period   : int           — EMA slow period (default from config)
-    swing_lookback: int           — bars each side to confirm a swing pivot
+    symbol : str                          — e.g. "BTCUSD"
+    data   : dict[str, pd.DataFrame]      — output of DataFetcher.fetch_all_timeframes()
     """
 
-    def __init__(
-        self,
-        df: pd.DataFrame,
-        fast_period: int = TREND["fast_ma"],
-        slow_period: int = TREND["slow_ma"],
-        swing_lookback: int = TREND["swing_lookback"],
-    ):
-        self.df = df.copy()
-        self.fast_period = fast_period
-        self.slow_period = slow_period
-        self.swing_lookback = swing_lookback
-        self._analyzed = False
+    def __init__(self, symbol: str, data: dict[str, pd.DataFrame]):
+        self.symbol = symbol
+        self.data = {role: df.copy() for role, df in data.items()}
+        self.results: dict[str, TimeframeTrend] = {}
 
     # ------------------------------------------------------------------
     # Public API
     # ------------------------------------------------------------------
 
-    def analyze(self) -> pd.DataFrame:
+    def analyze_all(self) -> dict[str, TimeframeTrend]:
+        """Run analysis on every timeframe. Returns results dict."""
+        for role in TIMEFRAME_ORDER:
+            if role not in self.data:
+                continue
+            self.results[role] = self._analyze_one(role, self.data[role])
+        return self.results
+
+    def overall_bias(self) -> str:
         """
-        Run all calculations and return the enriched DataFrame.
-        Call this once before using any other method.
+        Aggregate bias across all analyzed timeframes.
+
+        Returns "Bullish", "Bearish", or "Neutral" based on majority vote
+        weighted by timeframe importance (trend counts double).
         """
-        self._add_emas()
-        self._detect_swing_highs()
-        self._detect_swing_lows()
-        self._label_market_structure()
-        self._analyzed = True
-        return self.df
+        weights = {"trend": 2, "intermediate": 1, "entry": 1}
+        score = 0
+        total_weight = 0
+        for role, result in self.results.items():
+            w = weights.get(role, 1)
+            total_weight += w
+            if result.direction == "Uptrend":
+                score += w
+            elif result.direction == "Downtrend":
+                score -= w
 
-    def trend_direction(self) -> str:
+        if total_weight == 0:
+            return "Neutral"
+        ratio = score / total_weight
+        if ratio > 0.3:
+            return "Bullish"
+        if ratio < -0.3:
+            return "Bearish"
+        return "Neutral"
+
+    def htf_confirmed(self) -> bool:
         """
-        Return the current trend direction as a string:
-          "Uptrend"   — fast EMA above slow EMA AND last swing structure is HH/HL
-          "Downtrend" — fast EMA below slow EMA AND last swing structure is LH/LL
-          "Ranging"   — EMAs flat or conflicting signals
+        True when the highest timeframe (trend) is NOT ranging.
+        This is the primary filter — only trade when the macro trend is clear.
         """
-        self._require_analysis()
-        last = self.df.iloc[-1]
+        if "trend" not in self.results:
+            return False
+        return self.results["trend"].direction != "Ranging"
 
-        ema_bull = last["ema_fast"] > last["ema_slow"]
-        ema_bear = last["ema_fast"] < last["ema_slow"]
+    def print_summary(self) -> None:
+        """Print a structured multi-timeframe trend report."""
+        bias = self.overall_bias()
+        bias_color = _color(bias, {"Bullish": "green", "Bearish": "red", "Neutral": "yellow"})
 
-        # Look at the last few confirmed swing labels
-        recent = self.df.dropna(subset=["swing_label"]).tail(4)
-        labels = recent["swing_label"].tolist()
-
-        has_hh_hl = any(l in ("HH", "HL") for l in labels)
-        has_ll_lh = any(l in ("LL", "LH") for l in labels)
-
-        if ema_bull and has_hh_hl and not has_ll_lh:
-            return "Uptrend"
-        if ema_bear and has_ll_lh and not has_hh_hl:
-            return "Downtrend"
-        return "Ranging"
-
-    def latest_swing_highs(self, n: int = 3) -> pd.DataFrame:
-        """Return the last n confirmed swing highs."""
-        self._require_analysis()
-        return self.df[self.df["is_swing_high"]].tail(n)
-
-    def latest_swing_lows(self, n: int = 3) -> pd.DataFrame:
-        """Return the last n confirmed swing lows."""
-        self._require_analysis()
-        return self.df[self.df["is_swing_low"]].tail(n)
-
-    def summary(self) -> None:
-        """Print a human-readable summary of the current trend state."""
-        self._require_analysis()
-        direction = self.trend_direction()
-        last = self.df.iloc[-1]
-        last_date = self.df.index[-1]
-
-        print("=" * 50)
-        print(f"  TREND SUMMARY  ({last_date.strftime('%Y-%m-%d %H:%M')})")
-        print("=" * 50)
-        print(f"  Direction  : {direction}")
-        print(f"  Close      : {last['close']:.2f}")
-        print(f"  EMA {self.fast_period:>3}    : {last['ema_fast']:.2f}")
-        print(f"  EMA {self.slow_period:>3}    : {last['ema_slow']:.2f}")
+        _header(f"TREND ANALYSIS — {self.symbol}")
+        print(f"  Overall Bias : {bias_color}")
+        print(f"  HTF Confirmed: {'✓ Yes' if self.htf_confirmed() else '✗ No (Ranging)'}")
         print()
-        print("  Last swing highs:")
-        for ts, row in self.latest_swing_highs(3).iterrows():
-            print(f"    {ts.strftime('%Y-%m-%d %H:%M')}  high={row['high']:.2f}  [{row.get('swing_label', '')}]")
-        print("  Last swing lows:")
-        for ts, row in self.latest_swing_lows(3).iterrows():
-            print(f"    {ts.strftime('%Y-%m-%d %H:%M')}  low={row['low']:.2f}  [{row.get('swing_label', '')}]")
-        print("=" * 50)
+
+        for role in TIMEFRAME_ORDER:
+            if role not in self.results:
+                continue
+            r = self.results[role]
+            dir_color = _color(
+                r.direction,
+                {"Uptrend": "green", "Downtrend": "red", "Ranging": "yellow"},
+            )
+            last_close = r.df["close"].iloc[-1] if r.df is not None else 0.0
+            print(f"  ┌─ {r.label} ({'HTF' if role == 'trend' else 'MTF' if role == 'intermediate' else 'LTF'}) ")
+            print(f"  │  Direction  : {dir_color}")
+            print(f"  │  Close      : {last_close:.2f}")
+            print(f"  │  EMA Fast   : {r.ema_fast:.2f}  ({r.ema_signal})")
+            print(f"  │  EMA Slow   : {r.ema_slow:.2f}")
+            _print_swings("  │  Last Highs ", r.swing_highs[-3:])
+            _print_swings("  │  Last Lows  ", r.swing_lows[-3:])
+            print()
+
+        _divider()
 
     # ------------------------------------------------------------------
-    # Private helpers
+    # Private — per-timeframe analysis
     # ------------------------------------------------------------------
 
-    def _require_analysis(self):
-        if not self._analyzed:
-            raise RuntimeError("Call analyze() first.")
+    def _analyze_one(self, role: str, df: pd.DataFrame) -> TimeframeTrend:
+        params = TREND_PARAMS[role]
+        df = df.copy()
 
-    def _add_emas(self):
-        self.df["ema_fast"] = self.df["close"].ewm(span=self.fast_period, adjust=False).mean()
-        self.df["ema_slow"] = self.df["close"].ewm(span=self.slow_period, adjust=False).mean()
+        # EMAs
+        df["ema_fast"] = df["close"].ewm(span=params["fast_ema"], adjust=False).mean()
+        df["ema_slow"] = df["close"].ewm(span=params["slow_ema"], adjust=False).mean()
 
-    def _detect_swing_highs(self):
-        """
-        A candle is a swing high if its 'high' is the highest among
-        (swing_lookback) candles on each side.
-        """
-        n = self.swing_lookback
-        highs = self.df["high"]
-        is_swing = pd.Series(False, index=self.df.index)
+        last = df.iloc[-1]
+        ema_fast = float(last["ema_fast"])
+        ema_slow = float(last["ema_slow"])
+        ema_signal = "Bullish" if ema_fast > ema_slow else "Bearish" if ema_fast < ema_slow else "Neutral"
 
-        for i in range(n, len(self.df) - n):
-            window = highs.iloc[i - n : i + n + 1]
-            if highs.iloc[i] == window.max():
-                is_swing.iloc[i] = True
+        # Swing detection
+        n = params["swing_lookback"]
+        df["is_swing_high"] = _mark_swing_highs(df["high"], n)
+        df["is_swing_low"] = _mark_swing_lows(df["low"], n)
 
-        self.df["is_swing_high"] = is_swing
+        # Structure labelling
+        df["swing_label"] = pd.array([None] * len(df), dtype=object)
+        swing_highs, swing_lows = _label_structure(df)
 
-    def _detect_swing_lows(self):
-        """
-        A candle is a swing low if its 'low' is the lowest among
-        (swing_lookback) candles on each side.
-        """
-        n = self.swing_lookback
-        lows = self.df["low"]
-        is_swing = pd.Series(False, index=self.df.index)
+        # Trend direction
+        direction = _classify_direction(ema_signal, swing_highs, swing_lows)
 
-        for i in range(n, len(self.df) - n):
-            window = lows.iloc[i - n : i + n + 1]
-            if lows.iloc[i] == window.min():
-                is_swing.iloc[i] = True
+        # Bucket labelled points
+        def _last(points: list[SwingPoint], lbl: str) -> Optional[SwingPoint]:
+            hits = [p for p in points if p.label == lbl]
+            return hits[-1] if hits else None
 
-        self.df["is_swing_low"] = is_swing
+        result = TimeframeTrend(
+            role=role,
+            label=TIMEFRAMES[role]["label"],
+            direction=direction,
+            ema_fast=ema_fast,
+            ema_slow=ema_slow,
+            ema_signal=ema_signal,
+            swing_highs=swing_highs,
+            swing_lows=swing_lows,
+            last_hh=_last(swing_highs, "HH"),
+            last_ll=_last(swing_lows, "LL"),
+            last_hl=_last(swing_lows, "HL"),
+            last_lh=_last(swing_highs, "LH"),
+            df=df,
+        )
+        return result
 
-    def _label_market_structure(self):
-        """
-        Walk through confirmed swing points in chronological order and
-        label each one:
-          HH — Higher High   (new swing high above the previous swing high)
-          HL — Higher Low    (new swing low above the previous swing low)
-          LH — Lower High    (new swing high below the previous swing high)
-          LL — Lower Low     (new swing low below the previous swing low)
-        """
-        self.df["swing_label"] = pd.array([None] * len(self.df), dtype=object)
 
-        prev_sh = None   # previous swing high price
-        prev_sl = None   # previous swing low price
+# ---------------------------------------------------------------------------
+# Pure functions (stateless helpers)
+# ---------------------------------------------------------------------------
 
-        for idx, row in self.df.iterrows():
-            if row["is_swing_high"]:
-                if prev_sh is not None:
-                    label = "HH" if row["high"] > prev_sh else "LH"
-                    self.df.at[idx, "swing_label"] = label
-                prev_sh = row["high"]
+def _mark_swing_highs(highs: pd.Series, n: int) -> pd.Series:
+    """True where the high is the maximum over a [n, n] window."""
+    result = pd.Series(False, index=highs.index)
+    arr = highs.values
+    for i in range(n, len(arr) - n):
+        window = arr[i - n: i + n + 1]
+        if arr[i] == window.max() and arr[i] > arr[i - 1]:
+            result.iloc[i] = True
+    return result
 
-            if row["is_swing_low"]:
-                if prev_sl is not None:
-                    label = "HL" if row["low"] > prev_sl else "LL"
-                    self.df.at[idx, "swing_label"] = label
-                prev_sl = row["low"]
+
+def _mark_swing_lows(lows: pd.Series, n: int) -> pd.Series:
+    """True where the low is the minimum over a [n, n] window."""
+    result = pd.Series(False, index=lows.index)
+    arr = lows.values
+    for i in range(n, len(arr) - n):
+        window = arr[i - n: i + n + 1]
+        if arr[i] == window.min() and arr[i] < arr[i - 1]:
+            result.iloc[i] = True
+    return result
+
+
+def _label_structure(df: pd.DataFrame) -> tuple[list[SwingPoint], list[SwingPoint]]:
+    """
+    Walk the DataFrame chronologically and label each swing point as
+    HH / LH (swing highs) or HL / LL (swing lows).
+    Returns two lists: swing_highs, swing_lows.
+    """
+    swing_highs: list[SwingPoint] = []
+    swing_lows: list[SwingPoint] = []
+    prev_sh_price: Optional[float] = None
+    prev_sl_price: Optional[float] = None
+
+    for ts, row in df.iterrows():
+        if row["is_swing_high"]:
+            if prev_sh_price is None:
+                label = "SH"  # first swing high — no comparison yet
+            else:
+                label = "HH" if row["high"] > prev_sh_price else "LH"
+            sp = SwingPoint(timestamp=ts, price=float(row["high"]), kind="high", label=label)
+            swing_highs.append(sp)
+            df.at[ts, "swing_label"] = label
+            prev_sh_price = float(row["high"])
+
+        if row["is_swing_low"]:
+            if prev_sl_price is None:
+                label = "SL"
+            else:
+                label = "HL" if row["low"] > prev_sl_price else "LL"
+            sp = SwingPoint(timestamp=ts, price=float(row["low"]), kind="low", label=label)
+            swing_lows.append(sp)
+            df.at[ts, "swing_label"] = label
+            prev_sl_price = float(row["low"])
+
+    return swing_highs, swing_lows
+
+
+def _classify_direction(
+    ema_signal: str,
+    swing_highs: list[SwingPoint],
+    swing_lows: list[SwingPoint],
+) -> str:
+    """
+    Combine EMA alignment with market structure labels to classify direction.
+
+    Uptrend   : EMA bullish AND recent structure shows HH + HL
+    Downtrend : EMA bearish AND recent structure shows LH + LL
+    Ranging   : conflicting or insufficient signals
+    """
+    recent_high_labels = {p.label for p in swing_highs[-4:]}
+    recent_low_labels = {p.label for p in swing_lows[-4:]}
+
+    has_bullish_structure = bool(
+        recent_high_labels & {"HH"} and recent_low_labels & {"HL"}
+    )
+    has_bearish_structure = bool(
+        recent_high_labels & {"LH"} and recent_low_labels & {"LL"}
+    )
+
+    if ema_signal == "Bullish" and has_bullish_structure:
+        return "Uptrend"
+    if ema_signal == "Bearish" and has_bearish_structure:
+        return "Downtrend"
+    return "Ranging"
+
+
+# ---------------------------------------------------------------------------
+# Print helpers
+# ---------------------------------------------------------------------------
+
+def _header(title: str) -> None:
+    w = 58
+    print("=" * w)
+    print(f"  {title}")
+    print("=" * w)
+
+
+def _divider() -> None:
+    print("=" * 58)
+
+
+def _color(text: str, mapping: dict[str, str]) -> str:
+    codes = {"green": "\033[92m", "red": "\033[91m", "yellow": "\033[93m"}
+    reset = "\033[0m"
+    c = codes.get(mapping.get(text, ""), "")
+    return f"{c}{text}{reset}"
+
+
+def _print_swings(label: str, points: list[SwingPoint]) -> None:
+    if not points:
+        print(f"{label}: —")
+        return
+    parts = []
+    for p in points:
+        parts.append(
+            f"{p.label}={p.price:.2f} "
+            f"({p.timestamp.strftime('%m-%d %H:%M')})"
+        )
+    print(f"{label}: {',  '.join(parts)}")
 
 
 # ---------------------------------------------------------------------------
 # Quick test
 # ---------------------------------------------------------------------------
 if __name__ == "__main__":
-    from trading_bot.data_fetcher import fetch_ohlcv
+    from trading_bot.data_fetcher import fetch_symbol
 
     for sym in ["BTCUSD", "XAUUSD"]:
-        print(f"\n{'#' * 55}")
-        print(f"  {sym}")
-        print(f"{'#' * 55}")
-        df = fetch_ohlcv(sym)
-        ta = TrendAnalyzer(df)
-        ta.analyze()
-        ta.summary()
+        data = fetch_symbol(sym)
+        ta = TrendAnalyzer(sym, data)
+        ta.analyze_all()
+        ta.print_summary()

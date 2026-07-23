@@ -1,3 +1,5 @@
 timestamp,symbol,action,reason,trend,last_bos,close,ema_fast,ema_slow,total_bos_events
 2026-07-23T05:13:53Z,BTCUSD,WAIT,"Trend=Ranging, Last BOS=Bearish — no clear confluence",Ranging,Bearish,65601.2734,65870.0033,65826.3164,143
 2026-07-23T05:13:54Z,XAUUSD,WAIT,"Trend=Ranging, Last BOS=Bullish — no clear confluence",Ranging,Bullish,4122.3999,4128.7317,4104.1566,126
+2026-07-23T05:19:36+00:00,BTCUSD,WAIT,Low,2,True,Bullish,Bearish,65612.9375,Uptrend,Uptrend,Downtrend,Bullish,Bearish,Bearish,"Mixed signals: bias=Bullish, cascade=Bearish, LTF BOS=Bearish"
+2026-07-23T05:19:38+00:00,XAUUSD,WAIT,Low,2,False,Neutral,Bullish,4125.7998,Ranging,Uptrend,Downtrend,Bullish,Bullish,Bearish,"HTF is Ranging — no clear macro trend, standing aside"

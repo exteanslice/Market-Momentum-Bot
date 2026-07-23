@@ -1,8 +1,8 @@
 """
 trading_bot/config.py
 =====================
-Central configuration for the trading bot.
-Edit symbols, timeframe, and strategy parameters here.
+Central configuration for the multi-timeframe trading bot.
+Edit symbols, timeframes, and strategy parameters here.
 """
 
 # ---------------------------------------------------------------------------
@@ -10,50 +10,94 @@ Edit symbols, timeframe, and strategy parameters here.
 # ---------------------------------------------------------------------------
 SYMBOLS = {
     "BTCUSD": {
-        "ticker": "BTC-USD",          # Yahoo Finance ticker
+        "ticker": "BTC-USD",
         "description": "Bitcoin / US Dollar",
-        "pip_size": 1.0,              # Minimum price movement (1 USD for BTC)
         "display_decimals": 2,
     },
     "XAUUSD": {
-        "ticker": "GC=F",             # Gold Futures on Yahoo Finance
+        "ticker": "GC=F",
         "description": "Gold / US Dollar (Futures)",
-        "pip_size": 0.1,
         "display_decimals": 2,
     },
 }
 
 # ---------------------------------------------------------------------------
-# Timeframe
+# Multi-Timeframe Configuration
 # ---------------------------------------------------------------------------
-# Valid intervals for yfinance: 1m, 2m, 5m, 15m, 30m, 60m, 90m,
-#                               1h, 1d, 5d, 1wk, 1mo, 3mo
-INTERVAL = "1h"          # Candle interval
-LOOKBACK_PERIOD = "60d"  # How far back to fetch data
+# Each timeframe role maps to a yfinance-compatible interval + lookback.
+# The hierarchy is: TREND (highest) → INTERMEDIATE → ENTRY (lowest)
+#
+# Valid yfinance intervals: 1m, 2m, 5m, 15m, 30m, 60m, 90m,
+#                           1h, 1d, 5d, 1wk, 1mo, 3mo
+#
+# Note: Intraday data (<1d) is capped at 60 days by Yahoo Finance.
+
+TIMEFRAMES = {
+    "trend": {
+        "label": "4H Trend",
+        "interval": "4h",
+        "period": "180d",      # lookback
+        "role": "Confirms overall market direction",
+    },
+    "intermediate": {
+        "label": "1H Intermediate",
+        "interval": "1h",
+        "period": "60d",
+        "role": "Confirms structure breaks and momentum alignment",
+    },
+    "entry": {
+        "label": "15M Entry",
+        "interval": "15m",
+        "period": "30d",
+        "role": "Pinpoints precise entry signals",
+    },
+}
+
+# Ordered from highest to lowest (used for cascade confirmation logic)
+TIMEFRAME_ORDER = ["trend", "intermediate", "entry"]
 
 # ---------------------------------------------------------------------------
-# Trend Analysis Parameters
+# Trend Analysis Parameters (per timeframe role)
 # ---------------------------------------------------------------------------
-TREND = {
-    "fast_ma": 20,        # Fast moving average period (EMA)
-    "slow_ma": 50,        # Slow moving average period (EMA)
-    "swing_lookback": 5,  # Bars each side to confirm a swing high/low
+TREND_PARAMS = {
+    "trend": {
+        "fast_ema": 20,
+        "slow_ema": 50,
+        "swing_lookback": 5,   # bars each side to confirm a swing pivot
+    },
+    "intermediate": {
+        "fast_ema": 20,
+        "slow_ema": 50,
+        "swing_lookback": 5,
+    },
+    "entry": {
+        "fast_ema": 9,
+        "slow_ema": 21,
+        "swing_lookback": 3,
+    },
 }
 
 # ---------------------------------------------------------------------------
 # Break of Structure (BOS) Parameters
 # ---------------------------------------------------------------------------
-BOS = {
-    "swing_lookback": 5,           # Bars each side for swing detection
-    "min_structure_pips": 10,      # Minimum distance (in pips) for a valid BOS
-    "confirmation_closes": 1,      # How many closes beyond the level to confirm
+BOS_PARAMS = {
+    "trend": {"swing_lookback": 5},
+    "intermediate": {"swing_lookback": 5},
+    "entry": {"swing_lookback": 3},
 }
 
 # ---------------------------------------------------------------------------
-# Risk Management (for future use)
+# Signal Confluence Thresholds
+# ---------------------------------------------------------------------------
+# A signal requires agreement from at least this many timeframe layers.
+# Maximum is 3 (trend + intermediate + entry).
+MIN_CONFLUENCE = 2
+
+# ---------------------------------------------------------------------------
+# Risk Management (informational — no live trading)
 # ---------------------------------------------------------------------------
 RISK = {
-    "risk_per_trade_pct": 1.0,    # % of account to risk per trade
+    "risk_per_trade_pct": 1.0,
     "max_open_trades": 2,
-    "default_rr_ratio": 2.0,      # Reward : Risk ratio target
+    "default_rr_ratio": 2.0,
 }
