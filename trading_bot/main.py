@@ -13,20 +13,41 @@ Cascade hierarchy
   30M     ┐  ENTRY tier        → pre-entry filter + trigger
   15M     ┘
 
-Modules integrated
-------------------
-  trend_analysis  — EMA, swing HH/HL/LH/LL per timeframe
-  bos_detector    — Break of Structure, tier cascade
-  choch_detector  — Change of Character, cross-TF conflict alerts
-  order_blocks    — Institutional entry zones from BOS candles
-  backtester      — Walk-forward historical performance
-  alerts          — Telegram notifications
+Entry confirmation — ALL 7 conditions checked
+----------------------------------------------
+  BUY  requires:
+    1. Macro (Weekly + Daily)      → Bullish bias
+    2. Intermediate (4H + 1H)     → Bullish trend + BOS
+    3. Discount zone               → price below 50 % of 4H swing range
+    4. Bullish liquidity sweep     → recent SSL sweep on 15M / 30M
+    5. High-quality Bullish OB     → unmitigated HQ block near price
+    6. Bullish FVG near price      → unfilled gap on entry TF
+    7. Entry BOS confirmed         → 30M or 15M Bullish BOS
+
+  SELL requires the mirror image (Premium zone, BSL sweep, Bearish OB/FVG).
+
+  Confidence:
+    HIGH   = 7 / 7 conditions met
+    MEDIUM = 5–6 / 7 (must include conditions 1, 2, 5, 7)
+    LOW    = < 5   → WAIT
+
+Modules
+-------
+  trend_analysis   — EMA alignment, swing HH/HL/LH/LL per timeframe
+  bos_detector     — Break of Structure, tier cascade
+  choch_detector   — Change of Character, cross-TF conflict alerts
+  order_blocks     — High-quality OB zones (quality scored 0–5)
+  liquidity_sweep  — BSL / SSL sweep detection
+  fvg_detector     — Fair Value Gap (imbalance) detection
+  alerts           — Telegram notifications
+  backtester       — Walk-forward historical performance
 
 Run
 ---
     python -m trading_bot.main                 # live analysis only
     python -m trading_bot.main --backtest      # include backtest
     python -m trading_bot.main --no-alerts     # suppress Telegram
+    python -m trading_bot.main --symbol BTCUSD # one symbol only
 """
 
 from __future__ import annotations
@@ -37,22 +58,76 @@ import argparse
 import pandas as pd
 from datetime import datetime, timezone
 from dataclasses import dataclass, field
+from typing import Optional
 
 from trading_bot.config import (
-    SYMBOLS,
-    TIMEFRAME_ORDER,
-    TIMEFRAMES,
-    TIERS,
-    SIGNAL_THRESHOLDS,
+    SYMBOLS, TIMEFRAME_ORDER, TIMEFRAMES, TIERS, SIGNAL_THRESHOLDS,
 )
 from trading_bot.data_fetcher import fetch_symbol
 from trading_bot.trend_analysis import TrendAnalyzer
-from trading_bot.bos_detector import BOSDetector, BOSCascade
+from trading_bot.bos_detector import BOSDetector
 from trading_bot.choch_detector import ChoCHDetector, ChoCHAlert
-from trading_bot.order_blocks import OrderBlockDetector, OrderBlock
+from trading_bot.order_blocks import OrderBlockDetector, OrderBlock, zone_position, market_range
+from trading_bot.liquidity_sweep import LiquiditySweepDetector, SweepEvent
+from trading_bot.fvg_detector import FVGDetector, FVG
 from trading_bot import alerts as tg
 
 SIGNALS_DIR = "signals"
+
+
+# ---------------------------------------------------------------------------
+# Entry Confirmation Checklist
+# ---------------------------------------------------------------------------
+
+@dataclass
+class EntryChecklist:
+    """7-condition entry gate result."""
+    macro_aligned:       bool = False   # 1. Macro bias agrees
+    intermediate_aligned: bool = False  # 2. Intermediate trend + BOS agrees
+    correct_zone:        bool = False   # 3. Price in correct Premium/Discount zone
+    liquidity_swept:     bool = False   # 4. Recent liquidity sweep in right direction
+    hq_ob_present:       bool = False   # 5. High-quality OB near price
+    fvg_present:         bool = False   # 6. Unfilled FVG near price
+    entry_bos:           bool = False   # 7. Entry TF BOS confirmed
+
+    # Detail strings shown in the signal box
+    notes: dict[str, str] = field(default_factory=dict)
+
+    @property
+    def total(self) -> int:
+        return sum([
+            self.macro_aligned, self.intermediate_aligned, self.correct_zone,
+            self.liquidity_swept, self.hq_ob_present, self.fvg_present, self.entry_bos,
+        ])
+
+    @property
+    def core_met(self) -> bool:
+        """Conditions 1, 2, 5, 7 are non-negotiable for MEDIUM+."""
+        return (self.macro_aligned and self.intermediate_aligned
+                and self.hq_ob_present and self.entry_bos)
+
+    @property
+    def confidence(self) -> str:
+        if self.total == 7:
+            return "HIGH"
+        if self.total >= 5 and self.core_met:
+            return "MEDIUM"
+        return "LOW"
+
+    @property
+    def action_allowed(self) -> bool:
+        return self.confidence in ("HIGH", "MEDIUM")
+
+    def rows(self) -> list[tuple[str, bool, str]]:
+        return [
+            ("1. Macro aligned",          self.macro_aligned,        self.notes.get("macro",    "")),
+            ("2. Intermediate aligned",    self.intermediate_aligned, self.notes.get("inter",    "")),
+            ("3. Correct zone",            self.correct_zone,         self.notes.get("zone",     "")),
+            ("4. Liquidity swept",         self.liquidity_swept,      self.notes.get("sweep",    "")),
+            ("5. HQ Order Block",          self.hq_ob_present,        self.notes.get("ob",       "")),
+            ("6. Fair Value Gap",          self.fvg_present,          self.notes.get("fvg",      "")),
+            ("7. Entry BOS confirmed",     self.entry_bos,            self.notes.get("entry",    "")),
+        ]
 
 
 # ---------------------------------------------------------------------------
@@ -64,18 +139,23 @@ class TradingSignal:
     symbol:            str
     action:            str        # "BUY" | "SELL" | "WAIT"
     confidence:        str        # "HIGH" | "MEDIUM" | "LOW"
-    tiers_confirmed:   int        # 0–3
-    macro_bias:        str
-    intermediate_bias: str
-    entry_bias:        str
-    cascade_direction: str
-    overall_bias:      str
-    last_close:        float
-    entry_zones:       list[OrderBlock] = field(default_factory=list)
-    choch_alerts:      list[ChoCHAlert] = field(default_factory=list)
-    reasons:           list[str]  = field(default_factory=list)
-    tf_directions:     dict[str, str] = field(default_factory=dict)
-    tf_bos:            dict[str, str] = field(default_factory=dict)
+    checklist:         EntryChecklist = field(default_factory=EntryChecklist)
+    direction:         str = "—"  # "Bullish" | "Bearish" | "—"
+    macro_bias:        str = "—"
+    intermediate_bias: str = "—"
+    entry_bias:        str = "—"
+    cascade_direction: str = "—"
+    overall_bias:      str = "—"
+    zone_label:        str = "—"   # "Premium" | "Discount" | "Equilibrium" …
+    zone_pct:          float = 50.0
+    last_close:        float = 0.0
+    hq_obs:            list[OrderBlock]  = field(default_factory=list)
+    fvgs:              list[FVG]         = field(default_factory=list)
+    sweeps:            list[SweepEvent]  = field(default_factory=list)
+    choch_alerts:      list[ChoCHAlert]  = field(default_factory=list)
+    reasons:           list[str]         = field(default_factory=list)
+    tf_directions:     dict[str, str]    = field(default_factory=dict)
+    tf_bos:            dict[str, str]    = field(default_factory=dict)
     timestamp:         str = ""
 
     @property
@@ -89,21 +169,31 @@ class TradingSignal:
         return c.get(self.confidence, "") + self.confidence + "\033[0m"
 
     def to_dict(self) -> dict:
+        cl = self.checklist
         d: dict = {
             "timestamp":         self.timestamp,
             "symbol":            self.symbol,
             "action":            self.action,
             "confidence":        self.confidence,
-            "tiers_confirmed":   self.tiers_confirmed,
-            "overall_bias":      self.overall_bias,
-            "cascade_direction": self.cascade_direction,
-            "last_close":        round(self.last_close, 4),
+            "conditions_met":    cl.total,
+            "zone":              self.zone_label,
+            "zone_pct":          round(self.zone_pct, 1),
             "macro_bias":        self.macro_bias,
             "intermediate_bias": self.intermediate_bias,
             "entry_bias":        self.entry_bias,
-            "entry_zones":       len(self.entry_zones),
+            "cascade":           self.cascade_direction,
+            "last_close":        round(self.last_close, 4),
+            "hq_obs":            len(self.hq_obs),
+            "fvgs":              len(self.fvgs),
+            "sweeps":            len(self.sweeps),
             "choch_alerts":      len(self.choch_alerts),
-            "reasons":           " | ".join(self.reasons),
+            "c1_macro":          int(cl.macro_aligned),
+            "c2_inter":          int(cl.intermediate_aligned),
+            "c3_zone":           int(cl.correct_zone),
+            "c4_sweep":          int(cl.liquidity_swept),
+            "c5_ob":             int(cl.hq_ob_present),
+            "c6_fvg":            int(cl.fvg_present),
+            "c7_entry_bos":      int(cl.entry_bos),
         }
         for role in TIMEFRAME_ORDER:
             lbl = TIMEFRAMES[role]["label"]
@@ -113,154 +203,183 @@ class TradingSignal:
 
 
 # ---------------------------------------------------------------------------
-# Signal engine
+# Signal engine — 7-condition gate
 # ---------------------------------------------------------------------------
 
 def build_signal(
-    symbol:   str,
-    ta:       TrendAnalyzer,
-    detector: BOSDetector,
-    choch:    ChoCHDetector,
-    ob:       OrderBlockDetector,
+    symbol:  str,
+    ta:      TrendAnalyzer,
+    bos:     BOSDetector,
+    choch:   ChoCHDetector,
+    ob:      OrderBlockDetector,
+    lsd:     LiquiditySweepDetector,
+    fvg:     FVGDetector,
 ) -> TradingSignal:
     """
-    3-tier cascade gate:
-      Tier 1 (Macro)        — Weekly + Daily trend bias
-      Tier 2 (Intermediate) — 4H + 1H trend + BOS alignment
-      Tier 3 (Entry)        — 30M / 15M BOS trigger
-
-    HIGH   = all 3 tiers aligned
-    MEDIUM = 2 tiers + entry triggered
-    LOW    = < 2  → WAIT
+    Evaluate all 7 entry conditions and produce a TradingSignal.
     """
-    cascade: BOSCascade | None = detector.cascade
-
-    macro_bias  = ta.tier_bias("macro")
-    int_bias    = ta.tier_bias("intermediate")
-    overall     = ta.overall_bias()
-
-    tier_bos      = detector.tier_bos
-    macro_bos     = (tier_bos.get("macro")        .direction if tier_bos.get("macro")        else "Neutral")
-    int_bos       = (tier_bos.get("intermediate") .direction if tier_bos.get("intermediate") else "Neutral")
-    entry_bos     = (tier_bos.get("entry")        .direction if tier_bos.get("entry")        else "Neutral")
-
-    cascade_dir = cascade.direction if cascade else "Neutral"
-    ltf_bos     = detector.last_direction("m15") or "—"
-    mtf_bos     = detector.last_direction("m30") or "—"
-
-    tf_directions = {role: r.direction for role, r in ta.results.items()}
-    tf_bos_map    = {role: (detector.last_direction(role) or "—") for role in TIMEFRAME_ORDER}
-
-    # Entry zones at current price
     last_close = _last_close(ta)
-    entry_zones = ob.entry_zones(last_close) if last_close else []
 
-    # Active ChoCH alerts
+    macro_bias = ta.tier_bias("macro")
+    int_bias   = ta.tier_bias("intermediate")
+    overall    = ta.overall_bias()
+
+    tier_bos  = bos.tier_bos
+    int_bos   = (tier_bos.get("intermediate").direction
+                 if tier_bos.get("intermediate") else "Neutral")
+    entry_bos = (tier_bos.get("entry").direction
+                 if tier_bos.get("entry") else "Neutral")
+
+    cascade_dir = bos.cascade.direction if bos.cascade else "Neutral"
     choch_alerts = choch.alerts
 
-    reasons:   list[str] = []
-    action     = "WAIT"
-    confidence = "LOW"
+    tf_directions = {role: r.direction for role, r in ta.results.items()}
+    tf_bos_map    = {role: (bos.last_direction(role) or "—") for role in TIMEFRAME_ORDER}
 
-    for target_dir in ("Bullish", "Bearish"):
-        action_str = "BUY" if target_dir == "Bullish" else "SELL"
+    # Current market zone (4H reference)
+    tr_h4 = ta.results.get("h4")
+    if tr_h4 and tr_h4.df is not None:
+        rh, rl = market_range(tr_h4.df, lookback=50)
+        zone_lbl = zone_position(last_close, rh, rl) if rh > rl else "Equilibrium"
+        zone_pct = ((last_close - rl) / (rh - rl) * 100) if rh > rl else 50.0
+    else:
+        zone_lbl, zone_pct = "Equilibrium", 50.0
 
-        macro_ok = macro_bias == target_dir
-        inter_ok = (int_bias == target_dir) and (int_bos == target_dir)
-        entry_ok = entry_bos == target_dir
+    # Evaluate for each direction; pick whichever scores higher
+    best_cl: Optional[EntryChecklist] = None
+    best_dir = "—"
 
-        # ChoCH penalty — active high-severity ChoCH against direction = warn
-        choch_conflict = any(
-            a.severity == "HIGH" and (
-                (target_dir == "Bullish" and "Bearish" in a.ltf_choch.direction) or
-                (target_dir == "Bearish" and "Bullish" in a.ltf_choch.direction)
-            )
-            for a in choch_alerts
+    for target in ("Bullish", "Bearish"):
+        cl    = EntryChecklist()
+        notes = cl.notes
+
+        # ── Condition 1: Macro aligned ──────────────────────────────────
+        cl.macro_aligned = (macro_bias == target)
+        notes["macro"] = f"bias={macro_bias}"
+
+        # ── Condition 2: Intermediate trend + BOS ───────────────────────
+        cl.intermediate_aligned = (int_bias == target) and (int_bos == target)
+        notes["inter"] = f"trend={int_bias}  BOS={int_bos}"
+
+        # ── Condition 3: Correct zone ────────────────────────────────────
+        if target == "Bullish":
+            cl.correct_zone = zone_lbl in ("Discount", "Extreme Discount")
+        else:
+            cl.correct_zone = zone_lbl in ("Premium", "Extreme Premium")
+        notes["zone"] = f"{zone_lbl}  ({zone_pct:.1f}% of range)"
+
+        # ── Condition 4: Liquidity sweep ─────────────────────────────────
+        if target == "Bullish":
+            sweep_evt = (lsd.recent_sweep("m15", "Bullish Sweep")
+                         or lsd.recent_sweep("m30", "Bullish Sweep"))
+        else:
+            sweep_evt = (lsd.recent_sweep("m15", "Bearish Sweep")
+                         or lsd.recent_sweep("m30", "Bearish Sweep"))
+        cl.liquidity_swept = sweep_evt is not None
+        notes["sweep"] = (
+            f"{sweep_evt.direction} @ {sweep_evt.timestamp.strftime('%m-%d %H:%M')} "
+            f"swept {sweep_evt.swept_level:.2f}  {sweep_evt.bars_ago}bars ago"
+            if sweep_evt else "no recent sweep on 15M/30M"
         )
 
-        tiers_ok = sum([macro_ok, inter_ok, entry_ok])
-        if tiers_ok == 0:
-            continue
-
-        # Build reasons
-        if macro_ok:
-            reasons.append(
-                f"✓ Macro ({', '.join(TIMEFRAMES[r]['label'] for r in TIERS['macro'])}): "
-                f"bias = {target_dir}"
+        # ── Condition 5: High-quality OB near price ──────────────────────
+        if target == "Bullish":
+            nearby_obs = ob.hq_bullish(last_close)
+        else:
+            nearby_obs = ob.hq_bearish(last_close)
+        cl.hq_ob_present = len(nearby_obs) > 0
+        if nearby_obs:
+            best_ob = max(nearby_obs, key=lambda b: b.quality_score)
+            notes["ob"] = (
+                f"{best_ob.label} {best_ob.kind} OB {best_ob.zone_str}  "
+                f"{best_ob.quality_stars}  {best_ob.zone_label}"
             )
         else:
-            reasons.append(f"✗ Macro not confirmed (bias={macro_bias})")
+            notes["ob"] = "no HQ OB within 0.5% of price"
 
-        if inter_ok:
-            reasons.append(
-                f"✓ Intermediate ({', '.join(TIMEFRAMES[r]['label'] for r in TIERS['intermediate'])}): "
-                f"trend={int_bias}  BOS={int_bos}"
+        # ── Condition 6: Fair Value Gap near price ───────────────────────
+        fvg_kind = "Bullish" if target == "Bullish" else "Bearish"
+        nearby_fvgs = [g for g in fvg.at_price(last_close, kind=fvg_kind)
+                       if not g.filled]
+        # Also check 1H for FVGs
+        h1_fvg = fvg.nearest("h1", last_close, kind=fvg_kind)
+        if h1_fvg and not h1_fvg.filled and h1_fvg.price_near_zone(last_close):
+            if h1_fvg not in nearby_fvgs:
+                nearby_fvgs.append(h1_fvg)
+        cl.fvg_present = len(nearby_fvgs) > 0
+        if nearby_fvgs:
+            g = nearby_fvgs[0]
+            notes["fvg"] = (
+                f"{g.label} {g.kind} FVG {g.zone_str}  "
+                f"{g.quality}  {g.bars_ago}bars ago"
             )
         else:
-            reasons.append(f"✗ Intermediate not confirmed — trend={int_bias}  BOS={int_bos}")
+            notes["fvg"] = f"no unfilled {fvg_kind} FVG near price"
 
-        if entry_ok:
-            reasons.append(
-                f"✓ Entry ({', '.join(TIMEFRAMES[r]['label'] for r in TIERS['entry'])}): "
-                f"BOS={entry_bos}  15M={ltf_bos}  30M={mtf_bos}"
-            )
-        else:
-            reasons.append(
-                f"✗ Entry not triggered — 15M BOS={ltf_bos}  30M BOS={mtf_bos}"
-            )
+        # ── Condition 7: Entry BOS confirmed ─────────────────────────────
+        cl.entry_bos = (entry_bos == target)
+        ltf_15 = bos.last_direction("m15") or "—"
+        ltf_30 = bos.last_direction("m30") or "—"
+        notes["entry"] = f"15M BOS={ltf_15}  30M BOS={ltf_30}"
 
-        if choch_conflict:
-            reasons.append(
-                f"⚠  HIGH-severity ChoCH conflict detected — increased reversal risk"
-            )
+        # ── Pick better direction ─────────────────────────────────────────
+        if best_cl is None or cl.total > best_cl.total:
+            best_cl  = cl
+            best_dir = target
 
-        if entry_zones:
-            zone_strs = [f"{z.label} {z.kind} OB {z.zone_str}" for z in entry_zones[:3]]
-            reasons.append(f"🎯 Price is at/near Order Block(s): {', '.join(zone_strs)}")
+    # Resolve final action
+    cl = best_cl or EntryChecklist()
+    if cl.action_allowed:
+        action    = "BUY"  if best_dir == "Bullish" else "SELL"
+        conf      = cl.confidence
+    else:
+        action    = "WAIT"
+        conf      = "LOW"
 
-        # Determine action + confidence
-        if tiers_ok >= SIGNAL_THRESHOLDS["HIGH"]:
-            action     = action_str
-            confidence = "HIGH"
-            if choch_conflict:
-                confidence = "MEDIUM"
-                reasons.append("Confidence downgraded to MEDIUM due to ChoCH conflict")
-        elif tiers_ok >= SIGNAL_THRESHOLDS["MEDIUM"] and entry_ok:
-            action     = action_str
-            confidence = "MEDIUM"
-        else:
-            action     = "WAIT"
-            confidence = "LOW"
-            reasons.append(
-                f"Only {tiers_ok}/3 tiers confirmed — need entry trigger"
-                if not entry_ok else
-                f"Only {tiers_ok}/3 tiers confirmed — insufficient confluence"
-            )
+    # Build reasons list from checklist
+    reasons = []
+    for name, passed, detail in cl.rows():
+        tick = "✓" if passed else "✗"
+        reasons.append(f"{tick} {name}: {detail}")
 
-        break   # processed dominant direction
-
-    if not reasons:
-        reasons.append(
-            f"No directional alignment — macro={macro_bias}  "
-            f"intermediate trend={int_bias}  BOS cascade={cascade_dir}"
+    # Active ChoCH conflict
+    choch_conflict = any(
+        a.severity == "HIGH" and (
+            (best_dir == "Bullish" and "Bearish" in a.ltf_choch.direction) or
+            (best_dir == "Bearish" and "Bullish" in a.ltf_choch.direction)
         )
+        for a in choch_alerts
+    )
+    if choch_conflict and conf == "HIGH":
+        conf = "MEDIUM"
+        reasons.append("⚠  Confidence downgraded to MEDIUM — active HIGH ChoCH conflict")
+
+    # Collect display items
+    recent_sweeps = [
+        s for role in ["m15", "m30"]
+        for s in (lsd.sweeps.get(role, [])[-3:])
+        if s.is_recent
+    ]
+    nearby_fvgs_all = fvg.at_price(last_close)
+    hq_obs_all      = ob.entry_zones(last_close, high_quality_only=True)
 
     return TradingSignal(
         symbol=symbol,
         action=action,
-        confidence=confidence,
-        tiers_confirmed=sum([
-            macro_bias in ("Bullish", "Bearish"),
-            int_bos    in ("Bullish", "Bearish"),
-            entry_bos  in ("Bullish", "Bearish"),
-        ]),
+        confidence=conf,
+        checklist=cl,
+        direction=best_dir,
         macro_bias=macro_bias,
         intermediate_bias=int_bias,
         entry_bias=entry_bos,
         cascade_direction=cascade_dir,
         overall_bias=overall,
+        zone_label=zone_lbl,
+        zone_pct=zone_pct,
         last_close=last_close,
-        entry_zones=entry_zones,
+        hq_obs=hq_obs_all,
+        fvgs=nearby_fvgs_all,
+        sweeps=recent_sweeps,
         choch_alerts=choch_alerts,
         reasons=reasons,
         tf_directions=tf_directions,
@@ -272,7 +391,7 @@ def build_signal(
 def _last_close(ta: TrendAnalyzer) -> float:
     for role in ["m15", "m30", "h1", "h4"]:
         r = ta.results.get(role)
-        if r and r.df is not None:
+        if r and r.df is not None and not r.df.empty:
             return float(r.df["close"].iloc[-1])
     return 0.0
 
@@ -285,50 +404,60 @@ def run_symbol(symbol: str, send_alerts: bool = True) -> TradingSignal:
     _banner(f"  {symbol}  —  {SYMBOLS[symbol]['description']}")
 
     # 1. Fetch
-    print(f"\n[1/5] Fetching 6 timeframes ...")
+    print(f"\n[1/7] Fetching 6 timeframes ...")
     print()
     data = fetch_symbol(symbol, verbose=True)
 
     # 2. Trend analysis
-    print(f"\n[2/5] Trend analysis ...")
+    print(f"\n[2/7] Trend analysis ...")
     ta = TrendAnalyzer(symbol, data)
     ta.analyze_all()
     ta.print_summary()
 
     # 3. BOS detection
-    print(f"\n[3/5] Break of Structure ...")
-    bos = BOSDetector(symbol, ta.results)
-    bos.detect_all()
-    bos.print_summary()
+    print(f"\n[3/7] Break of Structure ...")
+    bos_det = BOSDetector(symbol, ta.results)
+    bos_det.detect_all()
+    bos_det.print_summary()
 
     # 4. ChoCH detection
-    print(f"\n[4/5] Change of Character ...")
+    print(f"\n[4/7] Change of Character ...")
     choch = ChoCHDetector(symbol, ta.results)
     choch.detect_all()
     choch.print_summary()
 
-    # 5. Order Blocks
-    print(f"\n[5/5] Order Blocks ...")
-    ob = OrderBlockDetector(symbol, ta.results, bos.events)
-    ob.detect_all()
+    # 5. Liquidity Sweep detection
+    print(f"\n[5/7] Liquidity Sweeps ...")
+    lsd = LiquiditySweepDetector(symbol, ta.results)
+    lsd.detect_all()
+    lsd.print_summary()
+
+    # 6. Fair Value Gaps
+    print(f"\n[6/7] Fair Value Gaps ...")
+    fvg = FVGDetector(symbol, ta.results)
+    fvg.detect_all()
     last_close = _last_close(ta)
+    fvg.print_summary(current_price=last_close if last_close else None)
+
+    # 7. Order Blocks (high-quality)
+    print(f"\n[7/7] High-Quality Order Blocks ...")
+    ob = OrderBlockDetector(symbol, ta.results, bos_det.events)
+    ob.detect_all()
     ob.print_summary(current_price=last_close if last_close else None)
 
     # Build signal
-    sig = build_signal(symbol, ta, bos, choch, ob)
+    sig = build_signal(symbol, ta, bos_det, choch, ob, lsd, fvg)
     _print_signal(sig)
 
     # Telegram alerts
     if send_alerts:
         if sig.action in ("BUY", "SELL"):
             tg.send_signal_alert(sig)
-
         for alert in sig.choch_alerts:
             if alert.severity == "HIGH":
                 tg.send_choch_alert(symbol, alert)
-
-        for zone in sig.entry_zones:
-            if not zone.mitigated and (zone.in_discount or zone.in_premium):
+        for zone in sig.hq_obs:
+            if zone.in_discount or zone.in_premium:
                 tg.send_order_block_alert(symbol, zone.role, zone)
 
     return sig
@@ -339,7 +468,7 @@ def run_symbol(symbol: str, send_alerts: bool = True) -> TradingSignal:
 # ---------------------------------------------------------------------------
 
 def _print_signal(sig: TradingSignal) -> None:
-    W = 66
+    W = 70
 
     def _row(content: str) -> None:
         import re
@@ -350,19 +479,18 @@ def _print_signal(sig: TradingSignal) -> None:
     bar = "─" * (W - 2)
     print("\n┌" + bar + "┐")
     _row(f"  FINAL SIGNAL  [{sig.symbol}]  →  {sig._action_col}")
-    _row(f"  Confidence: {sig._conf_col}   ({sig.tiers_confirmed}/3 tiers)")
-    _row(f"  Close: {sig.last_close:.4f}   Bias: {sig.overall_bias}   Cascade: {sig.cascade_direction}")
+    _row(f"  Confidence: {sig._conf_col}   ({sig.checklist.total}/7 conditions)")
+    _row(f"  Close: {sig.last_close:.4f}   Bias: {sig.overall_bias}   Zone: {sig.zone_label} ({sig.zone_pct:.1f}%)")
     print("├" + bar + "┤")
 
-    # Tier table
-    tier_data = [
-        ("🌍 MACRO",        f"Weekly + Daily",    sig.macro_bias),
-        ("📊 INTERMEDIATE", f"4H + 1H",           sig.intermediate_bias),
-        ("🎯 ENTRY",        f"30M + 15M",          sig.entry_bias),
-    ]
-    for icon, tfs, val in tier_data:
-        check = "✓" if val in ("Bullish", "Bearish") else "–"
-        _row(f"  {check} {icon} ({tfs}): {_col(val)}")
+    # 7-condition checklist
+    _row("  ENTRY CHECKLIST:")
+    for name, passed, detail in sig.checklist.rows():
+        icon   = "✓" if passed else "✗"
+        col    = "\033[92m" if passed else "\033[91m"
+        reset  = "\033[0m"
+        detail_short = detail[:40] + "…" if len(detail) > 40 else detail
+        _row(f"  {col}{icon}{reset} {name:<26} {detail_short}")
 
     print("├" + bar + "┤")
 
@@ -371,26 +499,32 @@ def _print_signal(sig: TradingSignal) -> None:
         _row(f"  ⚠  ChoCH Alerts ({len(sig.choch_alerts)}):")
         for a in sig.choch_alerts[:2]:
             _row(f"     [{a.severity}] {a.htf_label} {a.htf_trend} ← {a.ltf_label} {a.ltf_choch.direction}")
-
         print("├" + bar + "┤")
 
-    # Entry zones
-    if sig.entry_zones:
-        _row(f"  🎯 Entry Zones (price is at/near {len(sig.entry_zones)} OB):")
-        for z in sig.entry_zones[:3]:
-            star = " ★" if (z.in_discount or z.in_premium) else ""
-            _row(f"     {z.label} {z.kind} OB  {z.zone_str}{star}")
+    # HQ Order Blocks near price
+    if sig.hq_obs:
+        _row(f"  🏛  HQ Order Blocks near price ({len(sig.hq_obs)}):")
+        for b in sig.hq_obs[:3]:
+            star = " ★" if (b.in_discount or b.in_premium) else ""
+            _row(f"     {b.label} {b.kind} OB {b.zone_str}  {b.quality_stars}{star}")
         print("├" + bar + "┤")
 
-    # Reasons
-    for r in sig.reasons:
-        for line in _wrap(r, W - 4):
-            _row(f"  {line}")
+    # FVGs near price
+    if sig.fvgs:
+        _row(f"  📊 FVGs near price ({len(sig.fvgs)}):")
+        for g in sig.fvgs[:3]:
+            _row(f"     {g.label} {g.kind} FVG {g.zone_str}  {g.quality}")
+        print("├" + bar + "┤")
 
-    print("├" + bar + "┤")
+    # Recent sweeps
+    if sig.sweeps:
+        _row(f"  💧 Recent Liquidity Sweeps:")
+        for s in sig.sweeps[:3]:
+            _row(f"     {s.label} {s.direction} — swept {s.swept_level:.2f}  {s.bars_ago}bars ago")
+        print("├" + bar + "┤")
 
     # Per-TF table
-    _row(f"  {'TF':<7} {'Tier':<14} {'Trend':<14} {'Last BOS'}")
+    _row(f"  {'TF':<7} {'Tier':<14} {'Trend':<14} {'BOS'}")
     _row(f"  {'─'*6} {'─'*13} {'─'*13} {'─'*10}")
     for role in TIMEFRAME_ORDER:
         lbl  = TIMEFRAMES[role]["label"]
@@ -407,18 +541,22 @@ def _print_signal(sig: TradingSignal) -> None:
 # ---------------------------------------------------------------------------
 
 def print_final_summary(signals: list[TradingSignal]) -> None:
-    W = 82
+    W = 96
     print("\n" + "=" * W)
     print("  FINAL SIGNAL SUMMARY — ALL SYMBOLS")
     print("=" * W)
-    h = f"  {'Symbol':<10} {'Action':<6} {'Conf':<7} {'Macro':<10} {'Inter.':<10} {'Entry':<10} {'OB Zones':<10} ChoCH"
+    h = (f"  {'Symbol':<10} {'Action':<6} {'Conf':<7} {'Conds':>5} "
+         f"{'Zone':<18} {'Macro':<10} {'Inter.':<10} {'Entry':<10} "
+         f"{'HQ OBs':>6} {'FVGs':>5} ChoCH")
     print(h)
-    print(f"  {'─'*9} {'─'*5} {'─'*6} {'─'*9} {'─'*9} {'─'*9} {'─'*9} {'─'*5}")
+    print("  " + "─" * (W - 2))
     for s in signals:
         print(
             f"  {s.symbol:<10} {s.action:<6} {s.confidence:<7} "
-            f"{s.macro_bias:<10} {s.intermediate_bias:<10} "
-            f"{s.entry_bias:<10} {len(s.entry_zones):<10} "
+            f"{s.checklist.total:>4}/7  "
+            f"{s.zone_label:<18} {s.macro_bias:<10} "
+            f"{s.intermediate_bias:<10} {s.entry_bias:<10} "
+            f"{len(s.hq_obs):>6} {len(s.fvgs):>5} "
             f"{len(s.choch_alerts)} alert(s)"
         )
     print("=" * W)
@@ -432,8 +570,9 @@ def save_signals(signals: list[TradingSignal]) -> None:
     os.makedirs(SIGNALS_DIR, exist_ok=True)
     date = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     path = os.path.join(SIGNALS_DIR, f"signals_{date}.csv")
-    df   = pd.DataFrame([s.to_dict() for s in signals])
-    df.to_csv(path, mode="a", index=False, header=not os.path.exists(path))
+    new_file = not os.path.exists(path)
+    df = pd.DataFrame([s.to_dict() for s in signals])
+    df.to_csv(path, mode="a", index=False, header=new_file)
     print(f"\n  [Signals saved → {path}]")
 
 
@@ -442,7 +581,7 @@ def save_signals(signals: list[TradingSignal]) -> None:
 # ---------------------------------------------------------------------------
 
 def _banner(title: str) -> None:
-    W = 68
+    W = 70
     print("\n" + "█" * W)
     print(title)
     print("█" * W)
@@ -453,48 +592,36 @@ def _col(text: str) -> str:
     return codes.get(text, "") + text + "\033[0m"
 
 
-def _wrap(text: str, width: int) -> list[str]:
-    words = text.split()
-    lines, cur = [], ""
-    for w in words:
-        if len(cur) + len(w) + 1 > width:
-            lines.append(cur); cur = w
-        else:
-            cur = (cur + " " + w).strip()
-    if cur:
-        lines.append(cur)
-    return lines or [""]
-
-
 # ---------------------------------------------------------------------------
 # Entry point
 # ---------------------------------------------------------------------------
 
 def _parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Multi-timeframe trading bot")
-    p.add_argument("--backtest",   action="store_true", help="Run backtester after live analysis")
-    p.add_argument("--no-alerts",  action="store_true", help="Suppress Telegram notifications")
-    p.add_argument("--symbol",     default=None,        help="Run for one symbol only (e.g. BTCUSD)")
+    p.add_argument("--backtest",  action="store_true", help="Run backtester after live analysis")
+    p.add_argument("--no-alerts", action="store_true", help="Suppress Telegram notifications")
+    p.add_argument("--symbol",    default=None,        help="Run for one symbol only (e.g. BTCUSD)")
     return p.parse_args()
 
 
 def main() -> list[TradingSignal]:
-    args         = _parse_args()
-    send_alerts  = not args.no_alerts
-    symbols      = [args.symbol] if args.symbol and args.symbol in SYMBOLS else list(SYMBOLS.keys())
+    args        = _parse_args()
+    send_alerts = not args.no_alerts
+    symbols     = [args.symbol] if args.symbol and args.symbol in SYMBOLS else list(SYMBOLS.keys())
 
     now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
-    W   = 68
+    W   = 70
     print("█" * W)
     print("  MULTI-TIMEFRAME TRADING BOT  (6-level cascade)")
-    print(f"  Symbols    : {', '.join(symbols)}")
-    cascade = "  →  ".join(
-        f"{TIMEFRAMES[r]['label']} ({TIMEFRAMES[r]['tier']})"
+    print(f"  Symbols  : {', '.join(symbols)}")
+    cascade = " → ".join(
+        f"{TIMEFRAMES[r]['label']}({TIMEFRAMES[r]['tier'][:1].upper()})"
         for r in TIMEFRAME_ORDER
     )
-    print(f"  Cascade    : {cascade}")
-    print(f"  Modules    : Trend · BOS · ChoCH · Order Blocks · Alerts")
-    print(f"  Run at     : {now}")
+    print(f"  Cascade  : {cascade}")
+    print(f"  Modules  : Trend · BOS · ChoCH · Sweep · FVG · HQ-OB · Alerts")
+    print(f"  Entry    : 7-condition gate (all conditions scored)")
+    print(f"  Run at   : {now}")
     print("█" * W)
 
     if send_alerts and tg.credentials_configured():
@@ -509,7 +636,9 @@ def main() -> list[TradingSignal]:
         try:
             signals.append(run_symbol(symbol, send_alerts=send_alerts))
         except Exception as exc:
+            import traceback
             print(f"\n[ERROR] {symbol}: {exc}", file=sys.stderr)
+            traceback.print_exc()
             errors.append({"symbol": symbol, "error": str(exc)})
 
     print_final_summary(signals)

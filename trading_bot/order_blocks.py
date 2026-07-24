@@ -1,31 +1,38 @@
 """
 trading_bot/order_blocks.py
 ============================
-Order Block (OB) detection across all 6 timeframes.
+High-quality Order Block (OB) detection across all 6 timeframes.
 
 What is an Order Block?
 -----------------------
 An Order Block is the last opposing candle immediately BEFORE a BOS.
-It marks the zone where institutional orders were placed that caused the move.
+It marks the zone where institutional orders were placed.
 
-  Bullish OB — the last BEARISH (red) candle before a Bullish BOS
-               → entry zone: OB low → OB high
-               → price is expected to react bullishly on pullback into this zone
+  Bullish OB — last BEARISH candle before a Bullish BOS
+  Bearish OB — last BULLISH candle before a Bearish BOS
 
-  Bearish OB — the last BULLISH (green) candle before a Bearish BOS
-               → entry zone: OB low → OB high
-               → price is expected to react bearishly on pullback into this zone
+High-Quality Filter (5 criteria, scored 0–5)
+--------------------------------------------
+  1. Strong body    — candle body ≥ 50 % of its range (not a doji/shadow)
+  2. Meaningful size— OB range ≥ 0.5 × ATR(14) at that point
+  3. Near a swing   — OB formed within 5 bars of a swing high/low
+  4. Zone alignment — Bullish OB in Discount zone; Bearish OB in Premium zone
+  5. Strong BOS     — BOS candle closed ≥ 0.3 % beyond the broken level
+
+Only OBs with quality score ≥ 3 are retained as high-quality.
+
+Premium / Discount Zones (Fibonacci-based)
+-------------------------------------------
+Uses the last significant swing range (50-bar high → 50-bar low):
+  Extreme Discount  < 38.2 %   of range
+  Discount          38.2 – 50 %
+  Equilibrium       50 %
+  Premium           50 – 61.8 %
+  Extreme Premium   > 61.8 %
 
 Mitigation
 ----------
-An OB is "mitigated" (used up) when price trades back through the 50% level
-of the OB candle (the midpoint).  Mitigated OBs are shown but deprioritised.
-
-Premium / Discount zones
-------------------------
-  Bullish OB in a Bullish trend at or below the 50% of the last swing = Discount
-  Bearish OB in a Bearish trend at or above the 50% of the last swing = Premium
-  These are the highest-probability setups.
+An OB is mitigated when price trades through its 50 % midpoint.
 
 Usage:
     from trading_bot.order_blocks import OrderBlockDetector
@@ -37,12 +44,55 @@ Usage:
 from __future__ import annotations
 
 import pandas as pd
+import numpy as np
 from dataclasses import dataclass, field
 from typing import Optional
 
 from trading_bot.config import TIMEFRAME_ORDER, TIMEFRAMES, TIERS
 from trading_bot.trend_analysis import TimeframeTrend
 from trading_bot.bos_detector import BOSEvent
+
+# ---------------------------------------------------------------------------
+# Quality threshold
+# ---------------------------------------------------------------------------
+MIN_QUALITY_SCORE = 3   # 0–5; only OBs at or above this are high-quality
+ATR_PERIOD        = 14
+SWING_PROXIMITY   = 5   # bars — OB must be within this many bars of a swing
+
+# Fibonacci zone thresholds (as fraction of range from low)
+FIB_38  = 0.382
+FIB_50  = 0.500
+FIB_618 = 0.618
+
+
+# ---------------------------------------------------------------------------
+# Premium / Discount helper
+# ---------------------------------------------------------------------------
+
+def zone_position(price: float, range_high: float, range_low: float) -> str:
+    """
+    Return the Fibonacci zone label for a price within [range_low, range_high].
+    Used both here and by main.py's signal gate.
+    """
+    span = range_high - range_low
+    if span <= 0:
+        return "Equilibrium"
+    frac = (price - range_low) / span
+    if frac >= FIB_618:
+        return "Extreme Premium"
+    if frac >= FIB_50:
+        return "Premium"
+    if frac >= FIB_38:
+        return "Equilibrium"
+    if frac >= 0:
+        return "Discount"
+    return "Extreme Discount"
+
+
+def market_range(df: pd.DataFrame, lookback: int = 50) -> tuple[float, float]:
+    """Return (high, low) of the last `lookback` bars — the current swing range."""
+    recent = df.tail(lookback)
+    return float(recent["high"].max()), float(recent["low"].min())
 
 
 # ---------------------------------------------------------------------------
@@ -51,22 +101,25 @@ from trading_bot.bos_detector import BOSEvent
 
 @dataclass
 class OrderBlock:
-    """A single Order Block zone."""
+    """A single Order Block zone with quality scoring."""
     role:          str
-    label:         str           # "15M", "1H", etc.
+    label:         str
     tier:          str
-    kind:          str           # "Bullish" or "Bearish"
+    kind:          str           # "Bullish" | "Bearish"
     ob_high:       float
     ob_low:        float
     ob_open:       float
     ob_close:      float
-    ob_timestamp:  pd.Timestamp  # the OB candle itself
-    bos_timestamp: pd.Timestamp  # the BOS that validated it
+    ob_timestamp:  pd.Timestamp
+    bos_timestamp: pd.Timestamp
     bos_level:     float
+    quality_score: int  = 0      # 0–5
+    score_detail:  dict = field(default_factory=dict)
     mitigated:     bool = False
     mitigation_ts: Optional[pd.Timestamp] = None
-    in_discount:   bool = False  # Bullish OB below 50% swing range
-    in_premium:    bool = False  # Bearish OB above 50% swing range
+    in_discount:   bool = False
+    in_premium:    bool = False
+    zone_label:    str  = "Equilibrium"
 
     @property
     def midpoint(self) -> float:
@@ -77,23 +130,31 @@ class OrderBlock:
         return f"{self.ob_low:.2f} — {self.ob_high:.2f}"
 
     @property
+    def quality_stars(self) -> str:
+        return "★" * self.quality_score + "☆" * (5 - self.quality_score)
+
+    @property
+    def is_high_quality(self) -> bool:
+        return self.quality_score >= MIN_QUALITY_SCORE and not self.mitigated
+
+    @property
     def status(self) -> str:
         if self.mitigated:
             return "Mitigated"
-        if self.in_discount or self.in_premium:
-            return "★ Premium/Discount"
-        return "Active"
+        q = f"HQ [{self.quality_stars}]" if self.is_high_quality else f"LQ [{self.quality_stars}]"
+        zone = ""
+        if self.in_discount:
+            zone = " Discount"
+        elif self.in_premium:
+            zone = " Premium"
+        return q + zone
 
     def price_in_zone(self, price: float) -> bool:
         return self.ob_low <= price <= self.ob_high
 
     def is_near_zone(self, price: float, pct: float = 0.005) -> bool:
-        """True if price is within pct % above the OB zone (approaching)."""
         buffer = self.ob_high * pct
-        if self.kind == "Bullish":
-            return self.ob_low - buffer <= price <= self.ob_high + buffer
-        else:
-            return self.ob_low - buffer <= price <= self.ob_high + buffer
+        return (self.ob_low - buffer) <= price <= (self.ob_high + buffer)
 
 
 # ---------------------------------------------------------------------------
@@ -102,13 +163,13 @@ class OrderBlock:
 
 class OrderBlockDetector:
     """
-    Identifies Order Block zones from confirmed BOS events across all timeframes.
+    Identifies high-quality Order Block zones from confirmed BOS events.
 
     Parameters
     ----------
     symbol        : str
     trend_results : dict[str, TimeframeTrend]
-    bos_events    : dict[str, list[BOSEvent]]  — from BOSDetector.detect_all()
+    bos_events    : dict[str, list[BOSEvent]]
     """
 
     def __init__(
@@ -127,7 +188,7 @@ class OrderBlockDetector:
     # ------------------------------------------------------------------
 
     def detect_all(self) -> dict[str, list[OrderBlock]]:
-        """Find OBs on every timeframe, then check mitigation."""
+        """Find OBs on every timeframe, score quality, check mitigation."""
         self.blocks = {}
         for role in TIMEFRAME_ORDER:
             tr   = self.trend_results.get(role)
@@ -137,60 +198,97 @@ class OrderBlockDetector:
             self.blocks[role] = self._detect_one(role, tr, evts)
         return self.blocks
 
-    def active_blocks(self, role: str) -> list[OrderBlock]:
-        """Return only unmitigated OBs for a timeframe."""
-        return [b for b in self.blocks.get(role, []) if not b.mitigated]
+    def active(self, role: str, high_quality_only: bool = False) -> list[OrderBlock]:
+        blocks = [b for b in self.blocks.get(role, []) if not b.mitigated]
+        if high_quality_only:
+            blocks = [b for b in blocks if b.is_high_quality]
+        return blocks
 
-    def nearest_block(self, role: str, price: float) -> Optional[OrderBlock]:
-        """Return the closest active OB to the current price."""
-        active = self.active_blocks(role)
+    def hq_bullish(self, price: float) -> list[OrderBlock]:
+        """All active high-quality Bullish OBs near current price."""
+        result = []
+        for role in TIMEFRAME_ORDER:
+            for b in self.active(role, high_quality_only=True):
+                if b.kind == "Bullish" and b.is_near_zone(price):
+                    result.append(b)
+        return result
+
+    def hq_bearish(self, price: float) -> list[OrderBlock]:
+        """All active high-quality Bearish OBs near current price."""
+        result = []
+        for role in TIMEFRAME_ORDER:
+            for b in self.active(role, high_quality_only=True):
+                if b.kind == "Bearish" and b.is_near_zone(price):
+                    result.append(b)
+        return result
+
+    def nearest(self, role: str, price: float) -> Optional[OrderBlock]:
+        active = self.active(role)
         if not active:
             return None
         return min(active, key=lambda b: abs(b.midpoint - price))
 
-    def entry_zones(self, price: float) -> list[OrderBlock]:
-        """
-        Return all active OBs across all timeframes where the current price
-        is inside or approaching (within 0.5 %) the zone.
-        """
+    def entry_zones(self, price: float, high_quality_only: bool = True) -> list[OrderBlock]:
         result = []
         for role in TIMEFRAME_ORDER:
-            for b in self.active_blocks(role):
-                if b.is_near_zone(price, pct=0.005):
+            for b in self.active(role, high_quality_only=high_quality_only):
+                if b.is_near_zone(price):
                     result.append(b)
         return result
 
+    def market_zone(self, role: str = "h4") -> tuple[str, float, float]:
+        """
+        Return (zone_label, range_high, range_low) for the given timeframe.
+        Used by the signal gate to determine premium/discount.
+        """
+        tr = self.trend_results.get(role)
+        if tr is None or tr.df is None:
+            return ("Equilibrium", 0.0, 0.0)
+        rh, rl = market_range(tr.df, lookback=50)
+        return (zone_position(0.0, rh, rl), rh, rl)   # label at price=0 is placeholder
+
     def print_summary(self, current_price: Optional[float] = None) -> None:
-        """Print a full OB report across all timeframes."""
-        _header(f"ORDER BLOCKS — {self.symbol}")
+        _header(f"ORDER BLOCKS (High-Quality Filter) — {self.symbol}")
 
         if current_price:
-            zones = self.entry_zones(current_price)
-            if zones:
-                print(f"  🎯 Price {current_price:.2f} is AT / NEAR {len(zones)} Order Block(s)!")
-                for z in zones:
-                    print(f"     {z.label} {z.kind} OB  {z.zone_str}  [{z.status}]")
+            hq_bull = self.hq_bullish(current_price)
+            hq_bear = self.hq_bearish(current_price)
+            if hq_bull or hq_bear:
+                print(f"  🎯 Price {current_price:.2f} is near {len(hq_bull)+len(hq_bear)} HQ Order Block(s)!")
+                for b in hq_bull:
+                    print(f"     ✅ {b.label} BULLISH OB  {b.zone_str}  {b.quality_stars}  {b.zone_label}")
+                for b in hq_bear:
+                    print(f"     🔴 {b.label} BEARISH OB  {b.zone_str}  {b.quality_stars}  {b.zone_label}")
                 print()
+
+            # Print current market zone
+            try:
+                tr_h4 = self.trend_results.get("h4")
+                if tr_h4 and tr_h4.df is not None:
+                    rh, rl = market_range(tr_h4.df)
+                    zlabel = zone_position(current_price, rh, rl)
+                    frac   = (current_price - rl) / (rh - rl) * 100 if rh > rl else 50
+                    print(f"  📊 Market Zone (4H): {zlabel}  ({frac:.1f}% of range {rl:.2f}–{rh:.2f})")
+                    print()
+            except Exception:
+                pass
 
         for tier_name, roles in TIERS.items():
             print(f"  ╔══ {tier_name.upper()} TIER")
             for role in roles:
                 blocks = self.blocks.get(role, [])
-                active = self.active_blocks(role)
+                hq     = [b for b in blocks if b.is_high_quality]
                 cfg    = TIMEFRAMES[role]
                 print(f"  ║")
-                print(f"  ╠─ {cfg['label']}  total={len(blocks)}  active={len(active)}")
+                print(f"  ╠─ {cfg['label']}  total={len(blocks)}  high-quality={len(hq)}  active={len(self.active(role))}")
 
-                # Show last 4 blocks, active first
-                shown = sorted(blocks[-6:], key=lambda b: (b.mitigated, -b.ob_timestamp.value))
+                shown = sorted(blocks[-6:], key=lambda b: (b.mitigated, b.quality_score < MIN_QUALITY_SCORE, -b.ob_timestamp.value))
                 for b in shown[:4]:
-                    kind_c  = _col_kind(b.kind)
-                    status  = f"[{b.status}]"
-                    marker  = " ← NEAR" if current_price and b.is_near_zone(current_price) else ""
+                    kind_c = _col_kind(b.kind)
+                    near   = " ← NEAR" if current_price and b.is_near_zone(current_price) else ""
                     print(
-                        f"  ║     [{kind_c}] {b.ob_timestamp.strftime('%Y-%m-%d %H:%M')} "
-                        f"zone={b.zone_str}  mid={b.midpoint:.2f}  "
-                        f"{status}{marker}"
+                        f"  ║     [{kind_c}] {b.ob_timestamp.strftime('%m-%d %H:%M')} "
+                        f"zone={b.zone_str}  {b.quality_stars}  [{b.status}]{near}"
                     )
                 if not blocks:
                     print("  ║     (no order blocks detected)")
@@ -201,7 +299,7 @@ class OrderBlockDetector:
         _divider()
 
     # ------------------------------------------------------------------
-    # Private — single-timeframe OB detection
+    # Private — single-timeframe detection
     # ------------------------------------------------------------------
 
     def _detect_one(
@@ -210,83 +308,119 @@ class OrderBlockDetector:
         tr:    TimeframeTrend,
         evts:  list[BOSEvent],
     ) -> list[OrderBlock]:
-        """
-        For each BOS event, find the last candle of the opposing colour
-        that occurred just before the BOS move began, then check mitigation.
-        """
-        df  = tr.df
+        df  = tr.df.copy()
         cfg = TIMEFRAMES[role]
-        blocks: list[OrderBlock] = []
 
-        # Pre-compute candle colour
-        df = df.copy()
         df["bullish"] = df["close"] > df["open"]
 
-        # Compute swing range for premium/discount classification
-        recent_high = df["high"].rolling(50, min_periods=10).max()
-        recent_low  = df["low"].rolling(50, min_periods=10).min()
-        df["swing_50pct"] = (recent_high + recent_low) / 2
+        # Compute ATR(14)
+        prev_c  = df["close"].shift(1)
+        tr_vals = pd.concat([
+            df["high"] - df["low"],
+            (df["high"] - prev_c).abs(),
+            (df["low"]  - prev_c).abs(),
+        ], axis=1).max(axis=1)
+        df["atr"] = tr_vals.ewm(span=ATR_PERIOD, adjust=False).mean()
+
+        # Swing markers for proximity check
+        is_sh = df.get("is_swing_high", pd.Series(False, index=df.index))
+        is_sl = df.get("is_swing_low",  pd.Series(False, index=df.index))
+
+        blocks: list[OrderBlock] = []
 
         for bos in evts:
-            # Find all candles strictly before the BOS timestamp
             pre_bos = df[df.index < bos.timestamp]
-            if len(pre_bos) < 2:
+            if len(pre_bos) < 3:
                 continue
 
+            atr_val = float(pre_bos["atr"].iloc[-1]) if not np.isnan(pre_bos["atr"].iloc[-1]) else 0.0
+
             if bos.direction == "Bullish":
-                # Bullish OB = last bearish candle before the bullish BOS
-                bearish_candles = pre_bos[~pre_bos["bullish"]]
-                if bearish_candles.empty:
+                bearish_c = pre_bos[~pre_bos["bullish"]]
+                if bearish_c.empty:
                     continue
-                ob_candle = bearish_candles.iloc[-1]
-                ob_ts     = bearish_candles.index[-1]
-
-                # OB zone: high and low of the bearish candle
-                ob_high = float(ob_candle["high"])
-                ob_low  = float(ob_candle["low"])
-
-                # Premium/discount: bullish OB below the 50% swing level = discount
-                swing_mid = float(df.loc[ob_ts, "swing_50pct"] if ob_ts in df.index else df["swing_50pct"].iloc[-1])
-                in_discount = ob_low < swing_mid
-
-                ob = OrderBlock(
-                    role=role, label=cfg["label"], tier=cfg["tier"],
-                    kind="Bullish",
-                    ob_high=ob_high, ob_low=ob_low,
-                    ob_open=float(ob_candle["open"]),
-                    ob_close=float(ob_candle["close"]),
-                    ob_timestamp=ob_ts,
-                    bos_timestamp=bos.timestamp,
-                    bos_level=bos.broken_level,
-                    in_discount=in_discount,
-                )
-
-            else:  # Bearish BOS → Bearish OB
-                bullish_candles = pre_bos[pre_bos["bullish"]]
-                if bullish_candles.empty:
+                ob_candle = bearish_c.iloc[-1]
+                ob_ts     = bearish_c.index[-1]
+                ob_high   = float(ob_candle["high"])
+                ob_low    = float(ob_candle["low"])
+                kind      = "Bullish"
+            else:
+                bullish_c = pre_bos[pre_bos["bullish"]]
+                if bullish_c.empty:
                     continue
-                ob_candle = bullish_candles.iloc[-1]
-                ob_ts     = bullish_candles.index[-1]
+                ob_candle = bullish_c.iloc[-1]
+                ob_ts     = bullish_c.index[-1]
+                ob_high   = float(ob_candle["high"])
+                ob_low    = float(ob_candle["low"])
+                kind      = "Bearish"
 
-                ob_high = float(ob_candle["high"])
-                ob_low  = float(ob_candle["low"])
+            # --- Quality scoring ---
+            score   = 0
+            detail  = {}
 
-                swing_mid = float(df.loc[ob_ts, "swing_50pct"] if ob_ts in df.index else df["swing_50pct"].iloc[-1])
-                in_premium = ob_high > swing_mid
+            # 1. Strong body
+            body  = abs(float(ob_candle["close"]) - float(ob_candle["open"]))
+            rng   = ob_high - ob_low or 1e-9
+            body_ratio = body / rng
+            detail["body_ratio"] = round(body_ratio, 2)
+            if body_ratio >= 0.50:
+                score += 1; detail["strong_body"] = True
+            else:
+                detail["strong_body"] = False
 
-                ob = OrderBlock(
-                    role=role, label=cfg["label"], tier=cfg["tier"],
-                    kind="Bearish",
-                    ob_high=ob_high, ob_low=ob_low,
-                    ob_open=float(ob_candle["open"]),
-                    ob_close=float(ob_candle["close"]),
-                    ob_timestamp=ob_ts,
-                    bos_timestamp=bos.timestamp,
-                    bos_level=bos.broken_level,
-                    in_premium=in_premium,
-                )
+            # 2. Meaningful size (≥ 0.5 × ATR)
+            detail["ob_range"] = round(ob_high - ob_low, 4)
+            detail["atr"]      = round(atr_val, 4)
+            if atr_val > 0 and (ob_high - ob_low) >= 0.5 * atr_val:
+                score += 1; detail["size_ok"] = True
+            else:
+                detail["size_ok"] = False
 
-            # Check mitigation (has price traded through the OB midpoint since?)
+            # 3. Near a swing point
+            ob_pos = list(pre_bos.index).index(ob_ts) if ob_ts in list(pre_bos.index) else -1
+            near_swing = False
+            if ob_pos >= 0:
+                window = pre_bos.iloc[max(0, ob_pos - SWING_PROXIMITY): ob_pos + SWING_PROXIMITY + 1]
+                near_swing = bool(is_sh[window.index].any() or is_sl[window.index].any())
+            detail["near_swing"] = near_swing
+            if near_swing:
+                score += 1
+
+            # 4. Zone alignment (discount for bullish, premium for bearish)
+            rh, rl = market_range(pre_bos)
+            zlabel = zone_position(ob_low, rh, rl)
+            detail["zone"] = zlabel
+            in_discount = zlabel in ("Discount", "Extreme Discount")
+            in_premium  = zlabel in ("Premium", "Extreme Premium")
+            if (kind == "Bullish" and in_discount) or (kind == "Bearish" and in_premium):
+                score += 1; detail["zone_aligned"] = True
+            else:
+                detail["zone_aligned"] = False
+
+            # 5. Strong BOS (close ≥ 0.3 % beyond broken level)
+            bos_strength = abs(bos.close_at_break - bos.broken_level) / bos.broken_level if hasattr(bos, "close_at_break") else 0.0
+            detail["bos_strength"] = round(bos_strength, 4)
+            if bos_strength >= 0.003 or (bos.strength == "Strong"):
+                score += 1; detail["strong_bos"] = True
+            else:
+                detail["strong_bos"] = False
+
+            ob = OrderBlock(
+                role=role, label=cfg["label"], tier=cfg["tier"],
+                kind=kind,
+                ob_high=ob_high, ob_low=ob_low,
+                ob_open=float(ob_candle["open"]),
+                ob_close=float(ob_candle["close"]),
+                ob_timestamp=ob_ts,
+                bos_timestamp=bos.timestamp,
+                bos_level=bos.broken_level,
+                quality_score=score,
+                score_detail=detail,
+                in_discount=in_discount,
+                in_premium=in_premium,
+                zone_label=zlabel,
+            )
+
             post_bos = df[df.index > bos.timestamp]
             ob = self._check_mitigation(ob, post_bos)
             blocks.append(ob)
@@ -295,7 +429,6 @@ class OrderBlockDetector:
 
     @staticmethod
     def _check_mitigation(ob: OrderBlock, post_df: pd.DataFrame) -> OrderBlock:
-        """Mark OB as mitigated if price has traded through its midpoint."""
         mid = ob.midpoint
         for ts, row in post_df.iterrows():
             if ob.kind == "Bullish" and float(row["low"]) <= mid:
@@ -322,9 +455,9 @@ def _col_kind(kind: str) -> str:
     return f"{c}{kind}{_RESET}"
 
 
-def _header(title: str) -> None:
+def _header(t: str) -> None:
     print("=" * 60)
-    print(f"  {title}")
+    print(f"  {t}")
     print("=" * 60)
 
 
