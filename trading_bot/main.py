@@ -61,7 +61,7 @@ from dataclasses import dataclass, field
 from typing import Optional
 
 from trading_bot.config import (
-    SYMBOLS, TIMEFRAME_ORDER, TIMEFRAMES, TIERS, SIGNAL_THRESHOLDS,
+    SYMBOLS, TIMEFRAME_ORDER, TIMEFRAMES, TIERS, SIGNAL_THRESHOLDS, RISK,
 )
 from trading_bot.data_fetcher import fetch_symbol
 from trading_bot.trend_analysis import TrendAnalyzer
@@ -70,6 +70,7 @@ from trading_bot.choch_detector import ChoCHDetector, ChoCHAlert
 from trading_bot.order_blocks import OrderBlockDetector, OrderBlock, zone_position, market_range
 from trading_bot.liquidity_sweep import LiquiditySweepDetector, SweepEvent
 from trading_bot.fvg_detector import FVGDetector, FVG
+from trading_bot.risk_manager import RiskManager, RiskLevels
 from trading_bot import alerts as tg
 
 SIGNALS_DIR = "signals"
@@ -156,6 +157,7 @@ class TradingSignal:
     reasons:           list[str]         = field(default_factory=list)
     tf_directions:     dict[str, str]    = field(default_factory=dict)
     tf_bos:            dict[str, str]    = field(default_factory=dict)
+    risk:              Optional[RiskLevels] = None   # None for WAIT signals
     timestamp:         str = ""
 
     @property
@@ -199,6 +201,23 @@ class TradingSignal:
             lbl = TIMEFRAMES[role]["label"]
             d[f"trend_{lbl}"] = self.tf_directions.get(role, "—")
             d[f"bos_{lbl}"]   = self.tf_bos.get(role, "—")
+        # Risk levels (when available)
+        if self.risk:
+            r = self.risk
+            d.update({
+                "sl":            round(r.stop_loss, 4),
+                "tp1":           round(r.tp1, 4),
+                "tp2":           round(r.tp2, 4),
+                "tp3":           round(r.tp3, 4),
+                "sl_distance":   round(r.sl_distance, 4),
+                "sl_pct":        round(r.sl_pct, 3),
+                "rr_to_tp1":     round(r.rr_to_tp1, 2),
+                "rr_to_tp2":     round(r.rr_to_tp2, 2),
+                "rr_passes":     int(r.rr_passes),
+                "risk_amount":   round(r.risk_amount, 2),
+                "position_size": round(r.position_size, 6),
+                "sl_method":     r.sl_method,
+            })
         return d
 
 
@@ -400,8 +419,18 @@ def _last_close(ta: TrendAnalyzer) -> float:
 # Per-symbol pipeline
 # ---------------------------------------------------------------------------
 
-def run_symbol(symbol: str, send_alerts: bool = True) -> TradingSignal:
+def run_symbol(
+    symbol:      str,
+    rm:          RiskManager,
+    send_alerts: bool = True,
+) -> TradingSignal:
     _banner(f"  {symbol}  —  {SYMBOLS[symbol]['description']}")
+
+    # ── Session gate ──────────────────────────────────────────────────────
+    allowed, block_reason = rm.is_trading_allowed()
+    if not allowed:
+        print(f"\n  🚫  TRADING BLOCKED for today: {block_reason}")
+        print(f"      No new signals will be issued for {symbol}.")
 
     # 1. Fetch
     print(f"\n[1/7] Fetching 6 timeframes ...")
@@ -445,11 +474,42 @@ def run_symbol(symbol: str, send_alerts: bool = True) -> TradingSignal:
     ob.detect_all()
     ob.print_summary(current_price=last_close if last_close else None)
 
-    # Build signal
+    # ── Build signal ──────────────────────────────────────────────────────
     sig = build_signal(symbol, ta, bos_det, choch, ob, lsd, fvg)
+
+    # ── Risk management ───────────────────────────────────────────────────
+    if sig.action in ("BUY", "SELL") and allowed:
+        risk_lvl = rm.calculate(
+            action=sig.action,
+            entry_price=sig.last_close,
+            symbol=symbol,
+            ta_results=ta.results,
+            ob_detector=ob,
+            lsd=lsd,
+        )
+        # Downgrade signal if it fails the RR filter
+        if risk_lvl is not None and not risk_lvl.rr_passes:
+            sig.action     = "WAIT"
+            sig.confidence = "LOW"
+            sig.reasons.append(
+                f"✗ RR filter: setup yields 1:{risk_lvl.rr_to_tp1:.1f} "
+                f"(minimum required: 1:{rm.min_rr:.1f}) — signal skipped"
+            )
+            risk_lvl = None
+        sig.risk = risk_lvl
+
+        if sig.action in ("BUY", "SELL"):
+            rm.record_signal_issued(symbol, sig.action)
+
+    elif sig.action in ("BUY", "SELL") and not allowed:
+        # Session blocked — override to WAIT but still show the analysis
+        sig.action     = "WAIT"
+        sig.confidence = "LOW"
+        sig.reasons.append(f"✗ Session blocked: {block_reason}")
+
     _print_signal(sig)
 
-    # Telegram alerts
+    # ── Telegram alerts ───────────────────────────────────────────────────
     if send_alerts:
         if sig.action in ("BUY", "SELL"):
             tg.send_signal_alert(sig)
@@ -535,29 +595,90 @@ def _print_signal(sig: TradingSignal) -> None:
 
     print("└" + bar + "┘\n")
 
+    # ── Risk card (printed separately, only when levels were calculated) ──
+    if sig.risk:
+        _print_risk_card(sig.risk)
+
+
+# ---------------------------------------------------------------------------
+# Risk card printer
+# ---------------------------------------------------------------------------
+
+def _print_risk_card(r: RiskLevels) -> None:
+    W   = 70
+    bar = "─" * (W - 2)
+    G, R, Y, B, RST = "\033[92m", "\033[91m", "\033[93m", "\033[1m", "\033[0m"
+
+    import re
+    def _row(label: str, value: str) -> None:
+        clean = re.sub(r'\033\[[0-9;]*m', '', f"  {label:<22}: {value}")
+        pad   = max(0, W - 2 - len(clean))
+        print(f"│  {label:<22}: {value}{' ' * pad}│")
+
+    ac = G if r.action == "BUY" else R
+    rr_c = G if r.rr_passes else R
+
+    print("┌" + bar + "┐")
+    _row(f"{B}RISK CARD{RST}", f"{ac}{B}{r.action}{RST}  {r.symbol}  (method: {r.sl_method})")
+    print("├" + bar + "┤")
+    _row("Entry",           f"{r.entry_price:>14,.4f}")
+    _row(f"{R}Stop Loss{RST}",
+         f"{R}{r.stop_loss:>14,.4f}{RST}   dist={r.sl_distance:,.4f} ({r.sl_pct:.2f}%)")
+    print("├" + bar + "┤")
+    _row(f"{G}TP 1  (1:{r.tp1_rr:.0f}){RST}",
+         f"{G}{r.tp1:>14,.4f}{RST}   +${r.reward_amount:,.2f}")
+    _row(f"{G}TP 2  (1:{r.tp2_rr:.0f}){RST}",
+         f"{G}{r.tp2:>14,.4f}{RST}   +${r.reward_amount_tp2:,.2f}")
+    _row(f"{G}TP 3  (1:{r.tp3_rr:.0f}) ✦{RST}",
+         f"{G}{r.tp3:>14,.4f}{RST}   runner")
+    if r.structural_tp:
+        _row(f"{Y}Structural TP{RST}",
+             f"{Y}{r.structural_tp:>14,.4f}{RST}   {r.structural_tp_label}")
+    print("├" + bar + "┤")
+    rr_tag = f"{rr_c}✓ PASSES{RST}" if r.rr_passes else f"{rr_c}✗ FAILS  —  min 1:{r.rr_to_tp1:.1f} needed{RST}"
+    _row("RR to TP1",    f"{rr_c}1 : {r.rr_to_tp1:.1f}{RST}    {rr_tag}")
+    _row("RR to TP2",    f"{rr_c}1 : {r.rr_to_tp2:.1f}{RST}")
+    print("├" + bar + "┤")
+    _row("Account",       f"${r.account_balance:>12,.2f}")
+    _row(f"{R}$ at risk  ({r.risk_pct:.1f}%){RST}",
+         f"{R}${r.risk_amount:>12,.2f}{RST}")
+    _row(f"{G}$ reward  TP1{RST}",
+         f"{G}${r.reward_amount:>12,.2f}{RST}")
+    _row("Position size", f"{r.position_size:>14.6f} units")
+    _row("Position value",f"${r.position_value:>12,.2f}")
+    print("└" + bar + "┘\n")
+
 
 # ---------------------------------------------------------------------------
 # Final summary
 # ---------------------------------------------------------------------------
 
 def print_final_summary(signals: list[TradingSignal]) -> None:
-    W = 96
+    W = 110
     print("\n" + "=" * W)
     print("  FINAL SIGNAL SUMMARY — ALL SYMBOLS")
     print("=" * W)
     h = (f"  {'Symbol':<10} {'Action':<6} {'Conf':<7} {'Conds':>5} "
-         f"{'Zone':<18} {'Macro':<10} {'Inter.':<10} {'Entry':<10} "
-         f"{'HQ OBs':>6} {'FVGs':>5} ChoCH")
+         f"{'Zone':<18} {'SL':>10} {'TP1':>10} {'TP2':>10} "
+         f"{'RR':>6} {'Risk$':>8} {'Size':>10}")
     print(h)
     print("  " + "─" * (W - 2))
     for s in signals:
+        if s.risk:
+            r = s.risk
+            sl_str   = f"{r.stop_loss:,.2f}"
+            tp1_str  = f"{r.tp1:,.2f}"
+            tp2_str  = f"{r.tp2:,.2f}"
+            rr_str   = f"1:{r.rr_to_tp1:.1f}"
+            risk_str = f"${r.risk_amount:,.0f}"
+            size_str = f"{r.position_size:.5f}"
+        else:
+            sl_str = tp1_str = tp2_str = rr_str = risk_str = size_str = "—"
         print(
             f"  {s.symbol:<10} {s.action:<6} {s.confidence:<7} "
             f"{s.checklist.total:>4}/7  "
-            f"{s.zone_label:<18} {s.macro_bias:<10} "
-            f"{s.intermediate_bias:<10} {s.entry_bias:<10} "
-            f"{len(s.hq_obs):>6} {len(s.fvgs):>5} "
-            f"{len(s.choch_alerts)} alert(s)"
+            f"{s.zone_label:<18} {sl_str:>10} {tp1_str:>10} {tp2_str:>10} "
+            f"{rr_str:>6} {risk_str:>8} {size_str:>10}"
         )
     print("=" * W)
 

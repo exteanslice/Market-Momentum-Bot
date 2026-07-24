@@ -163,10 +163,31 @@ SIGNAL_THRESHOLDS = {
 }
 
 # ---------------------------------------------------------------------------
-# Risk Management (informational — no live trading)
+# Risk Management
+# Edit these values to match your real account before running.
 # ---------------------------------------------------------------------------
 RISK = {
-    "risk_per_trade_pct": 1.0,
-    "max_open_trades": 2,
-    "default_rr_ratio": 2.0,
+    # ── Account ─────────────────────────────────────────────────────────
+    "account_balance":      10_000.0,  # USD — set to your actual balance
+
+    # ── Per-trade risk ───────────────────────────────────────────────────
+    "risk_per_trade_pct":   1.0,       # % of account risked per trade (1 R)
+                                       # e.g. $10,000 × 1% = $100 at risk
+
+    # ── Stop Loss ────────────────────────────────────────────────────────
+    # Priority: OB-based → Swing-based → ATR-based (tightest valid wins)
+    "sl_method_priority":   ["ob", "swing", "atr"],
+    "atr_sl_multiplier":    1.5,       # SL = entry ± (ATR × this)
+    "sl_ob_buffer_pct":     0.001,     # 0.1% buffer below/above OB zone
+
+    # ── Take Profit ──────────────────────────────────────────────────────
+    "min_rr_ratio":         2.0,       # reject signals with RR < this
+    "tp1_rr":               2.0,       # first target  (1 : 2)
+    "tp2_rr":               3.0,       # second target (1 : 3)
+    "tp3_rr":               5.0,       # runner target (1 : 5) — optional
+
+    # ── Session / Daily limits ───────────────────────────────────────────
+    "max_signals_per_day":  3,         # bot stops issuing signals after this many
+    "max_daily_losses":     2,         # stop after N recorded losses in a day
+    "max_daily_loss_pct":   3.0,       # stop after losing this % of account today
 }
